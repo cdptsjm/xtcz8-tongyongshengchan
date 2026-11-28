@@ -148,6 +148,30 @@ public class MainActivity extends Activity {
         // 功能卡片: 底部提示条长度(48~200px)
         root.addView(buildHintWidthCard());
 
+        // 功能卡片: 显示导航提示线
+        root.addView(buildSwitchCard(
+                "显示导航提示线",
+                "关闭后底部手势提示线不再显示（不影响手势操作）",
+                Settings.Global.getInt(getContentResolver(), HookMain.KEY_HINT_SHOW, 1) == 1,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton btn, boolean on) {
+                        saveInt(HookMain.KEY_HINT_SHOW, on ? 1 : 0);
+                    }
+                }));
+
+        // 功能卡片: 移除桌面小组件/消息页
+        root.addView(buildSwitchCard(
+                "精简桌面页面",
+                "开启后桌面只保留：联系人 / 表盘 / 应用（移除消息页、个人中心、动态插件页）",
+                Settings.Global.getInt(getContentResolver(), HookMain.KEY_REMOVE_LAUNCHER_PAGES, 0) == 1,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton btn, boolean on) {
+                        saveInt(HookMain.KEY_REMOVE_LAUNCHER_PAGES, on ? 1 : 0);
+                    }
+                }));
+
         // 功能卡片: 组件上下间距
         root.addView(buildCycleCard("组件上下间距", "上下间距", 
                 "点击切换：控制中心里组件之间的上下间距（默认 30%，100% 为原始间距）",

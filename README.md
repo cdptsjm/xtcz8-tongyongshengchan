@@ -16,7 +16,10 @@ XTC Z8 手表（Android 8.1，320x360 @320dpi）的 EdXposed 模块 + Magisk 模
 - 返回键修复：开启后用系统层 BACK 键注入执行返回，关闭则用应用广播
 
 ### 系统修复
-- 内部存储 DocumentsProvider（ROM 删除了 ExternalStorageProvider）
+- 联系人页接入系统通讯录（显示/添加均走 ContactsContract）
+- 全局伪装已登录（可开关）
+- 导航提示线长度可调 + 显示开关
+- 精简桌面页面（仅联系人/表盘/应用）- 内部存储 DocumentsProvider（ROM 删除了 ExternalStorageProvider）
 - 停用 xtcpartitionverify（空二进制导致 init 无限重启，常驻 ~23% CPU）
 - 修复 Settings 默认应用页崩溃（缺失 weather part / search 服务）
 - Chrome 适配（命令行缩放参数）

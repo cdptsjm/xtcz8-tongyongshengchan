@@ -31,7 +31,8 @@ function req(method, host, p, headers, body) {
   const tag = process.argv[2] || "v3.0";
   const assets = process.argv.slice(3);
   if (!token) throw new Error("no token");
-  const notesFile = path.join(__dirname, "..", "docs", "RELEASE_v3.0.md");
+  let notesFile = path.join(__dirname, "..", "docs", "RELEASE_" + tag + ".md");
+  if (!fs.existsSync(notesFile)) notesFile = path.join(__dirname, "..", "docs", "RELEASE_v3.0.md");
   const body = fs.existsSync(notesFile) ? fs.readFileSync(notesFile, "utf8") : "";
   const auth = { Authorization: "Bearer " + token, "User-Agent": "z8sbf" };
 
