@@ -1,0 +1,3162 @@
+package com.kimi.statusbarfix;
+
+import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.res.ColorStateList;
+import android.database.ContentObserver;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.media.AudioManager;
+import android.os.BatteryManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.format.DateFormat;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Method;
+import java.util.Date;
+import java.util.WeakHashMap;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+/**
+ * Z8 状态栏修复模块 v2.9
+ *
+ * 功能:
+ * 1. 修复 XTC Z8 状态栏窗口高度为 0、被沉浸式策略隐藏的问题;
+ * 2. 向空的状态栏视图注入内容(时钟 + 电量);
+ * 3. 默认隐藏状态栏(仅保留 8px 触发条), 从顶部下滑唤出, 再次下滑展开控制中心,
+ *    闲置数秒或上滑自动隐藏;
+ * 4. 设置项存于 Settings.Global, 由模块设置界面控制, SystemUI 侧实时生效。
+ *
+ * v2.9: 面板不再整体缩放(保持原始尺寸), 改为压缩面板内组件的上下间距(默认 30%),
+ *       让底部那排开关完整显示; 黑色遮罩仍铺满全屏。
+ *
+ * v2.8: WindowState.hideLw 在本 ROM 返回 boolean, 旧代码 setResult(null) 会让 YAHFA
+ *       返回时拆箱 null 抛 NPE, 打断 WMS performSurfacePlacement, 表现为整机卡顿。
+ *       改为按返回类型给值, 并且 callback 绝不让异常穿出。
+ */
+public class HookMain implements IXposedHookLoadPackage {
+
+    private static final String TAG = "Z8StatusBarFix";
+
+    /** 设置键: 1=默认隐藏下滑唤出, 0=常驻显示 */
+    public static final String KEY_PEEK = "z8sbf_peek_statusbar";
+    /** 设置键: 1=屏蔽小天才下拉控制中心 */
+    public static final String KEY_BLOCK_XTC = "z8sbf_block_xtc_pulldown";
+    /** 设置键: 面板内组件上下间距压缩百分比(0~100, 默认 30) */
+    public static final String KEY_GAP_PERCENT = "z8sbf_gap_percent";
+    /** 设置键: 快捷开关两排之间的行高百分比(50~100, 默认 80) */
+    public static final String KEY_ROW_PERCENT = "z8sbf_row_percent";
+    /** 设置键: 1=桌面用 XTC 下拉唤出原生控制中心(默认开) */
+    public static final String KEY_LAUNCHER_NATIVE = "z8sbf_launcher_native";
+    /** 设置键: 顶条(触发条)高度, 8~16px, 默认 8 */
+    public static final String KEY_TRIGGER_HEIGHT = "z8sbf_trigger_height";
+    /** 内部状态: 桌面是否在前台(由 launcher 进程写入) */
+    public static final String KEY_LAUNCHER_FG = "z8sbf_launcher_fg";
+    /** 设置键: 1=启用左侧返回手势(默认开) */
+    public static final String KEY_BACK_GESTURE = "z8sbf_back_gesture";
+    /** 设置键: 左侧返回手势触摸条宽度, 4~16px, 默认 12 */
+    public static final String KEY_BACK_WIDTH = "z8sbf_back_width";
+
+    private static final int DEFAULT_BACK_WIDTH = 12;
+    private static final int BACK_EDGE_MIN = 4;
+    private static final int BACK_EDGE_MAX = 16;
+    /** 触发返回的横向距离(px), 约为屏幕宽度的 1/4 */
+    private static final int BACK_TRIGGER_PX = 72;
+
+    private static final int DEFAULT_GAP_PERCENT = 30;
+    private static final int DEFAULT_ROW_PERCENT = 80;
+
+    // SYSTEM_UI_FLAG_FULLSCREEN | IMMERSIVE | IMMERSIVE_STICKY
+    private static final int HIDE_FLAGS = 0x00000004 | 0x00000800 | 0x00001000;
+    /** android:attr/colorAccent —— 该 ROM 主题里解析不出具体颜色 */
+    private static final int COLOR_ACCENT_ATTR = 0x01010435;
+    private static final int ACCENT_FALLBACK = 0xFF4FC3F7;
+
+    static final int BAR_HEIGHT_PX = 48;   // 对齐 24dp @ 320dpi
+    static final int TRIGGER_HEIGHT_PX = 8; // 隐藏时保留的触发条高度
+    static final long AUTO_HIDE_MS = 4000;
+    private static final float CLOCK_TEXT_PX = 24f;
+    private static final float BATT_TEXT_PX = 22f;
+
+    static PeekController sController;
+    /** 状态栏窗口根视图, 供 updateViewLayout hook 精确匹配 */
+    static volatile View sStatusBarRoot;
+    /** 面板内容容器(notification_panel), 用于压缩组件间距 */
+    private static volatile View sNotificationPanel;
+    /** hideLw 拦截计数(诊断用) */
+    private static int sHideLwHits;
+    /** launcher 侧 FrameViewGroup 实例, 用于"屏蔽下拉"开关即时生效 */
+    private static volatile WeakReference<Object> sFrameViewGroup =
+            new WeakReference<Object>(null);
+    private static volatile boolean sBlockObserverReady;
+    private static volatile Context sLauncherCtx;
+    /** 记录每个 View 的原始上下间距, 便于反复调整/还原 */
+    private static final WeakHashMap<View, int[]> sSpacingOrigins =
+            new WeakHashMap<View, int[]>();
+    private static volatile int sGapPercent = DEFAULT_GAP_PERCENT;
+    private static volatile int sRowPercent = DEFAULT_ROW_PERCENT;
+    /** 顶条高度(8~16px) */
+    private static volatile int sTriggerHeight = TRIGGER_HEIGHT_PX;
+    /** 桌面用 XTC 下拉唤出原生控制中心 */
+    private static volatile boolean sLauncherNative = true;
+    /** 桌面是否在前台 */
+    private static volatile boolean sLauncherForeground;
+    /** 上次由桌面下拉触发面板的时间(去抖) */
+    private static volatile long sLastLauncherExpand;
+    /** 开关分页容器(ViewPager)的原始高度, 用于按百分比压缩行高 */
+    private static int sPagerOrigHeight;
+    /** layout/qs_detail_item 的资源 id(用于崩溃兜底) */
+    private static int sQsDetailItemLayout;
+    /** invokeOriginalMethod 不可用时降级 */
+    private static volatile boolean sInvokeOriginalBroken;
+    /** TypedArray 兜底不可用时降级 */
+    private static volatile boolean sTypedArrayBroken;
+    /** Settings 侧 invokeOriginalMethod 不可用时降级 */
+    private static volatile boolean sSettingsInvokeBroken;
+    /** 长按电源键改为原生电源菜单 */
+    private static volatile boolean sPowerMenuRedirect = true;
+    /** 是否已成功把 mLongPressOnPowerBehavior 改成 GLOBAL_ACTIONS */
+    private static volatile boolean sPowerBehaviorSet;
+    /** 音量面板(自绘 overlay) */
+    private static volatile View sVolumePanel;
+    private static volatile ProgressBar sVolumeBar;
+    private static volatile TextView sVolumePct;
+    private static volatile TextView sVolumeLabel;
+    private static volatile Handler sVolumeHandler;
+    private static volatile Runnable sHideVolume;
+    /** 顶部中间下拉手柄(独立 overlay) */
+    private static volatile View sHandleView;
+    private static volatile boolean sHandleOk;
+    /** 左侧返回手势 */
+    private static volatile View sBackStrip;
+    private static volatile android.widget.FrameLayout sBackArrow;
+    private static volatile WindowManager.LayoutParams sBackArrowLp;
+    private static volatile WindowManager sBackWm;
+    private static volatile Context sSysuiCtx;
+    private static volatile int sBackWidthPx = DEFAULT_BACK_WIDTH;
+    private static volatile boolean sBackEnabled = true;
+    private static volatile boolean sBackInstalled;
+    /** 其它进程用的设置缓存(3 秒 TTL) */
+    private static final String ACTION_BACK = "com.kimi.statusbarfix.BACK";
+    private static final String ACTION_TOP_SWIPE = "com.kimi.statusbarfix.TOP_SWIPE";
+    /** 设置键: 1=手势导航(默认开) */
+    public static final String KEY_GESTURE_NAV = "z8sbf_gesture_nav";
+    /** 设置键: 底部手势条高度 12~24px */
+    public static final String KEY_NAV_HEIGHT = "z8sbf_nav_height";
+    /** 设置键: 导航模式 0=手势 1=三键(默认手势) */
+    public static final String KEY_NAV_MODE = "z8sbf_nav_mode";
+    /** 设置键: 底部手势提示条长度, 占屏宽百分比 40~80 */
+    public static final String KEY_HINT_WIDTH = "z8sbf_hint_width";
+    /** 设置键: 返回键修复 1=系统层注入 BACK 键, 0=应用广播 */
+    public static final String KEY_BACK_FIX = "z8sbf_back_fix";
+    /** 内部状态: 状态栏是否处于显示(48px)状态, 供稳定 insets 使用 */
+    public static final String KEY_BAR_SHOWN = "z8sbf_bar_shown";
+    private static volatile java.lang.ref.WeakReference<Object> sTopActivity;
+    private static volatile boolean sBackReceiverRegistered;
+    private static volatile int sBackOnCache = -1;
+    private static volatile long sBackOnAt;
+    /** 面板展开期间暂停"隐藏态强制 0 高度", 否则会卡住展开动画 */
+    private static volatile long sForceSuspendUntil;
+    /** 顶部下滑唤起后, 短暂忽略状态栏自身的触摸(避免同一次手势把面板也展开) */
+    private static volatile long sSuppressBarGestureUntil;
+
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) throws Throwable {
+        // 所有进程: 返回手势相关(屏蔽 SwipeDismissLayout + BACK 广播接收)
+        hookSwipeDismiss(lp);
+        hookAllAppsBack(lp);
+        // 目标包专属逻辑
+        if ("android".equals(lp.packageName)) {
+            hookSystemServer(lp);
+        } else if ("com.android.systemui".equals(lp.packageName)) {
+            hookSystemUI(lp);
+        } else if ("com.xtc.i3launcher".equals(lp.packageName)) {
+            hookLauncher(lp);
+        } else if ("com.android.settings".equals(lp.packageName)) {
+            hookSettings(lp);
+        } else if ("com.android.chrome".equals(lp.packageName)) {
+            hookChrome(lp);
+        }
+    }
+
+    /** 屏幕高度(px), 取系统 Resources, 兜底 360 */
+    private static int screenHeight() {
+        try {
+            int h = android.content.res.Resources.getSystem().getDisplayMetrics().heightPixels;
+            return h > 0 ? h : 360;
+        } catch (Throwable t) {
+            return 360;
+        }
+    }
+
+    private static int screenWidth() {
+        try {
+            int w = android.content.res.Resources.getSystem().getDisplayMetrics().widthPixels;
+            return w > 0 ? w : 320;
+        } catch (Throwable t) {
+            return 320;
+        }
+    }
+
+    /* ---------------- system_server 侧 ---------------- */
+
+    private static boolean backFixOn(Context c) {
+        long now = System.currentTimeMillis();
+        if (sBackFixCache < 0 || now - sBackFixAt > 2000) {
+            try {
+                sBackFixCache = Settings.Global.getInt(c.getContentResolver(), KEY_BACK_FIX, 1);
+            } catch (Throwable t) {
+                sBackFixCache = 1;
+            }
+            sBackFixAt = now;
+        }
+        return sBackFixCache == 1;
+    }
+
+    /** 用原生的 transient bar 机制显示/隐藏状态栏 */
+    private static void applyBarTransient() {
+        Object ctrl = sBarCtrl;
+        if (ctrl == null) return;
+        boolean want = false;
+        try {
+            Context c = sSystemCtx;
+            if (c != null) {
+                want = Settings.Global.getInt(c.getContentResolver(), KEY_BAR_SHOWN, 0) == 1;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (want) {
+                XposedHelpers.callMethod(ctrl, "showTransient");
+            } else {
+                XposedHelpers.callMethod(ctrl, "setBarShowingLw", false);
+            }
+            XposedBridge.log(TAG + ": transient bar want=" + want);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": transient bar failed: " + t);
+        }
+    }
+
+    /** 直接改 WMS DisplayContent 的稳定 insets 缓存(隐藏 0 / 显示 48) */
+    private static void applyStableInsets() {
+        Object wms = sWms;
+        if (wms == null) return;
+        int top = 0;
+        try {
+            Context ctx = (Context) XposedHelpers.getObjectField(wms, "mContext");
+            if (ctx != null) {
+                top = Settings.Global.getInt(ctx.getContentResolver(), KEY_BAR_SHOWN, 0) == 1
+                        ? BAR_HEIGHT_PX : 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object root = XposedHelpers.getObjectField(wms, "mRoot");
+            java.util.List<Object> displays = new java.util.ArrayList<Object>();
+            Object[] containers = new Object[]{root, wms};
+            for (Object container : containers) {
+                if (container == null) continue;
+                for (String fn : new String[]{"mChildren", "mDisplayContents", "mDisplays"}) {
+                    try {
+                        Object v = XposedHelpers.getObjectField(container, fn);
+                        if (v instanceof Iterable) {
+                            for (Object o : (Iterable<?>) v) if (o != null) displays.add(o);
+                        } else if (v instanceof java.util.Map) {
+                            displays.addAll(((java.util.Map<?, ?>) v).values());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            boolean changed = false;
+            if (!sInsetProbed) {
+                sInsetProbed = true;
+                try {
+                    for (java.lang.reflect.Field fld : wms.getClass().getDeclaredFields()) {
+                        String ln = fld.getName().toLowerCase();
+                        if (!ln.contains("stable") && !ln.contains("inset")) continue;
+                        fld.setAccessible(true);
+                        XposedBridge.log(TAG + ": wms field " + fld.getName() + " = " + fld.get(wms));
+                    }
+                    Object root0 = XposedHelpers.getObjectField(wms, "mRoot");
+                    if (root0 != null) {
+                        XposedBridge.log(TAG + ": root class " + root0.getClass().getName());
+                        for (java.lang.reflect.Field fld : root0.getClass().getDeclaredFields()) {
+                            String ln = fld.getName().toLowerCase();
+                            if (!ln.contains("stable") && !ln.contains("inset")) continue;
+                            fld.setAccessible(true);
+                            XposedBridge.log(TAG + ": root field " + fld.getName() + " = " + fld.get(root0));
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                for (Object dc0 : displays) {
+                    try {
+                        XposedBridge.log(TAG + ": dc class " + dc0.getClass().getName());
+                        for (java.lang.reflect.Field fld : dc0.getClass().getDeclaredFields()) {
+                            if (!fld.getName().toLowerCase().contains("inset")
+                                    && !fld.getName().toLowerCase().contains("stable")) continue;
+                            fld.setAccessible(true);
+                            Object v = fld.get(dc0);
+                            XposedBridge.log(TAG + ": dc field " + fld.getName() + " = " + v);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            for (Object dc : displays) {
+                try {
+                    Object r = XposedHelpers.getObjectField(dc, "mStableInsets");
+                    if (r instanceof android.graphics.Rect) {
+                        android.graphics.Rect rect = (android.graphics.Rect) r;
+                        if (rect.top != top) {
+                            rect.top = top;
+                            changed = true;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (changed) {
+                try {
+                    XposedHelpers.callMethod(wms, "requestTraversal");
+                } catch (Throwable ignored) {
+                }
+            }
+            XposedBridge.log(TAG + ": stable insets -> " + top + " displays=" + displays.size()
+                    + " changed=" + changed);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": applyStableInsets failed: " + t);
+        }
+    }
+
+
+    private void hookSystemServer(XC_LoadPackage.LoadPackageParam lp) {
+        // 顶部下滑: 和导航栏同一套系统手势监听(旁路, 不占触摸区域)。
+        // 回调实现在 PhoneWindowManager 的匿名内部类里(SystemGesturesPointerEventListener.Callbacks),
+        // 所以先等监听器构造完, 再对它的 mCallbacks 实例类挂 onSwipeFromTop。
+        try {
+            Class<?> sg = XposedHelpers.findClass(
+                    "com.android.server.policy.SystemGesturesPointerEventListener",
+                    lp.classLoader);
+            for (java.lang.reflect.Constructor<?> c : sg.getDeclaredConstructors()) {
+                XposedBridge.hookMethod(c, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object cb = XposedHelpers.getObjectField(param.thisObject, "mCallbacks");
+                            if (cb == null) return;
+                            int n = 0;
+                            for (Method m : cb.getClass().getDeclaredMethods()) {
+                                if ("onSwipeFromBottom".equals(m.getName())) {
+                                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                        @Override
+                                        protected void beforeHookedMethod(MethodHookParam q) {
+                                            try {
+                                                Object pwm = XposedHelpers.getObjectField(q.thisObject, "this$0");
+                                                Context ctx = (Context) XposedHelpers.getObjectField(pwm, "mContext");
+                                                boolean sup = ctx != null && gestureNavEnabled(ctx) && !navMode3Key(ctx);
+                                                XposedBridge.log(TAG + ": swipeFromBottom suppress=" + sup);
+                                                if (sup) {
+                                                    q.setResult(null); // 手势导航模式下, 不拉起三键导航栏
+                                                }
+                                            } catch (Throwable ignored) {
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
+                                if (!"onSwipeFromTop".equals(m.getName())) continue;
+                                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                                    @Override
+                                    protected void beforeHookedMethod(MethodHookParam q) {
+                                        try {
+                                            Object pwm0 = XposedHelpers.getObjectField(q.thisObject, "this$0");
+                                            Context ctx0 = (Context) XposedHelpers.getObjectField(pwm0, "mContext");
+                                            boolean shownNow = false;
+                                            if (ctx0 != null) {
+                                                try {
+                                                    shownNow = Settings.Global.getInt(
+                                                            ctx0.getContentResolver(), KEY_BAR_SHOWN, 0) == 1;
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                            if (shownNow) {
+                                                // 状态栏已显示: 这次下滑交给 ROM 去展开控制中心
+                                                return;
+                                            }
+                                            // 拦掉 ROM 自己的处理, 只显示状态栏
+                                            q.setResult(null);
+                                            Object pwm = XposedHelpers.getObjectField(q.thisObject, "this$0");
+                                            Context ctx = (Context) XposedHelpers.getObjectField(pwm, "mContext");
+                                            if (ctx != null) {
+                                                ctx.sendBroadcast(new android.content.Intent(ACTION_TOP_SWIPE)
+                                                        .addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND));
+                                                XposedBridge.log(TAG + ": top swipe");
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                });
+                                n++;
+                            }
+                            XposedBridge.log(TAG + ": onSwipeFromTop hooked x" + n
+                                    + " on " + cb.getClass().getName());
+                        } catch (Throwable t2) {
+                            XposedBridge.log(TAG + ": hook callbacks failed: " + t2);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t2) {
+            XposedBridge.log(TAG + ": hook SystemGestures failed: " + t2);
+        }
+        // 稳定 insets: 跟随状态栏实际状态(隐藏 0 / 显示 48), 消除应用顶部 30px 黑边
+        // 稳定 insets: 直接改 DisplayContent 缓存(隐藏 0 / 显示 48), 消除应用顶部 30px 黑边
+        // 把 policy 的状态栏高度置 0: 应用稳定 insets 不再预留 30px(消除顶部黑边)
+        // 探测: 找出是谁在给窗口提供 30px 顶部 inset
+        try {
+            Class<?> pwmp = XposedHelpers.findClass(
+                    "com.android.server.policy.PhoneWindowManager", lp.classLoader);
+            for (final Method m : pwmp.getDeclaredMethods()) {
+                final String nm = m.getName();
+                if (!"getStableInsetsLw".equals(nm) && !"getNonDecorInsetsLw".equals(nm)
+                        && !"getSystemDecorRectLw".equals(nm)
+                        && !"getStatusBarHeight".equals(nm)) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam p) {
+                        if (sInsetLogCount > 60) return;
+                        StringBuilder sb = new StringBuilder(nm);
+                        for (Object a : p.args) {
+                            if (a instanceof android.graphics.Rect) sb.append(" rect=").append(a);
+                        }
+                        sb.append(" ret=").append(p.getResult());
+                        XposedBridge.log(TAG + ": pwm-probe " + sb);
+                        sInsetLogCount++;
+                    }
+                });
+            }
+        } catch (Throwable t2) {
+            XposedBridge.log(TAG + ": probe failed: " + t2);
+        }
+        // 探测: 谁能把状态栏重新显示出来
+        try {
+            Class<?> pwm3 = XposedHelpers.findClass(
+                    "com.android.server.policy.PhoneWindowManager", lp.classLoader);
+            StringBuilder sb3 = new StringBuilder();
+            for (Method m : pwm3.getDeclaredMethods()) {
+                String n3 = m.getName().toLowerCase();
+                if (n3.contains("statusbar") || n3.contains("barshowing") || n3.contains("showbar")) {
+                    sb3.append(m.getName()).append(" ");
+                }
+            }
+            XposedBridge.log(TAG + ": pwm statusbar methods [" + sb3 + "]");
+            Class<?> wms3 = XposedHelpers.findClass(
+                    "com.android.server.wm.WindowManagerService", lp.classLoader);
+            StringBuilder sb4 = new StringBuilder();
+            for (Method m : wms3.getDeclaredMethods()) {
+                String n4 = m.getName().toLowerCase();
+                if (n4.contains("statusbar") || n4.contains("barshowing") || n4.contains("showbar")) {
+                    sb4.append(m.getName()).append(" ");
+                }
+            }
+            XposedBridge.log(TAG + ": wms statusbar methods [" + sb4 + "]");
+        } catch (Throwable t3) {
+            XposedBridge.log(TAG + ": statusbar probe failed: " + t3);
+        }
+        try {
+            Class<?> wsc = XposedHelpers.findClass("com.android.server.wm.WindowState", lp.classLoader);
+            StringBuilder sbw = new StringBuilder();
+            for (Method m : wsc.getDeclaredMethods()) {
+                String n = m.getName().toLowerCase();
+                if (n.contains("visibility") || n.contains("policyvisible")) sbw.append(m.getName()).append(" ");
+            }
+            XposedBridge.log(TAG + ": windowstate visibility methods [" + sbw + "]");
+        } catch (Throwable t9) {
+            XposedBridge.log(TAG + ": ws probe failed: " + t9);
+        }
+
+        try {
+            Class<?> wmsP = XposedHelpers.findClass(
+                    "com.android.server.wm.WindowManagerService", lp.classLoader);
+            StringBuilder sbA = new StringBuilder();
+            for (java.lang.reflect.Field fld : wmsP.getDeclaredFields()) {
+                String ln = fld.getName().toLowerCase();
+                if (ln.contains("statusbar") || ln.contains("bar")) sbA.append(fld.getName()).append(" ");
+            }
+            XposedBridge.log(TAG + ": wms bar fields [" + sbA + "]");
+            Class<?> pwmP = XposedHelpers.findClass(
+                    "com.android.server.policy.PhoneWindowManager", lp.classLoader);
+            StringBuilder sbB = new StringBuilder();
+            for (java.lang.reflect.Field fld : pwmP.getDeclaredFields()) {
+                String ln = fld.getName().toLowerCase();
+                if (ln.contains("statusbar") || ln.contains("bar")) sbB.append(fld.getName()).append(" ");
+            }
+            XposedBridge.log(TAG + ": pwm bar fields [" + sbB + "]");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": bar field probe failed: " + t);
+        }
+        // 探测 BarController(mStatusBarController) 的方法和状态字段
+        try {
+            Class<?> pwmB = XposedHelpers.findClass(
+                    "com.android.server.policy.PhoneWindowManager", lp.classLoader);
+            for (java.lang.reflect.Constructor<?> c : pwmB.getDeclaredConstructors()) {
+                XposedBridge.hookMethod(c, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object ctrl = XposedHelpers.getObjectField(param.thisObject, "mStatusBarController");
+                            if (ctrl == null) {
+                                XposedBridge.log(TAG + ": statusBarController null");
+                                return;
+                            }
+                            sBarCtrl = ctrl;
+                            try {
+                                Context ctxB = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
+                                if (ctxB != null) {
+                                    sSystemCtx = ctxB;
+                                    final android.os.Handler hB = new android.os.Handler(Looper.getMainLooper());
+                                    ctxB.getContentResolver().registerContentObserver(
+                                            Settings.Global.getUriFor(KEY_BAR_SHOWN), false,
+                                            new ContentObserver(hB) {
+                                                @Override
+                                                public void onChange(boolean self) {
+                                                    applyBarTransient();
+                                                }
+                                            });
+                                    XposedBridge.log(TAG + ": bar_shown observer installed");
+                                }
+                            } catch (Throwable t9) {
+                                XposedBridge.log(TAG + ": bar_shown observer failed: " + t9);
+                            }
+                            StringBuilder sb = new StringBuilder();
+                            for (Method m : ctrl.getClass().getDeclaredMethods()) {
+                                sb.append(m.getName()).append(" ");
+                            }
+                            XposedBridge.log(TAG + ": barcontroller class " + ctrl.getClass().getName()
+                                    + " super " + ctrl.getClass().getSuperclass());
+                            XposedBridge.log(TAG + ": barcontroller methods [" + sb + "]");
+                            Class<?> sup = ctrl.getClass().getSuperclass();
+                            if (sup != null && sup != Object.class) {
+                                StringBuilder sb2 = new StringBuilder();
+                                for (Method m2 : sup.getDeclaredMethods()) sb2.append(m2.getName()).append(" ");
+                                XposedBridge.log(TAG + ": barcontroller super methods [" + sb2 + "]");
+                                StringBuilder fb2 = new StringBuilder();
+                                for (java.lang.reflect.Field fld : sup.getDeclaredFields()) {
+                                    if (fld.getType() == boolean.class || fld.getType() == int.class) {
+                                        fld.setAccessible(true);
+                                        fb2.append(fld.getName()).append("=").append(fld.get(ctrl)).append(" ");
+                                    }
+                                }
+                                XposedBridge.log(TAG + ": barcontroller super state [" + fb2 + "]");
+                            }
+                            StringBuilder fb = new StringBuilder();
+                            for (java.lang.reflect.Field fld : ctrl.getClass().getDeclaredFields()) {
+                                String ln = fld.getName();
+                                if (fld.getType() == boolean.class || fld.getType() == int.class) {
+                                    fld.setAccessible(true);
+                                    fb.append(ln).append("=").append(fld.get(ctrl)).append(" ");
+                                }
+                            }
+                            XposedBridge.log(TAG + ": barcontroller state [" + fb + "]");
+                        } catch (Throwable t3) {
+                            XposedBridge.log(TAG + ": barcontroller probe failed: " + t3);
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": barcontroller probe hook failed: " + t);
+        }
+        // M2: 在 PhoneWindowManager.init 之后拿到 mStatusBarController(原生 BarController)
+        try {
+            Class<?> pwmI = XposedHelpers.findClass(
+                    "com.android.server.policy.PhoneWindowManager", lp.classLoader);
+            int ni = 0;
+            for (Method m : pwmI.getDeclaredMethods()) {
+                if (!"init".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object ctrl = XposedHelpers.getObjectField(param.thisObject, "mStatusBarController");
+                            if (ctrl == null) {
+                                XposedBridge.log(TAG + ": statusBarController null");
+                                return;
+                            }
+                            sBarCtrl = ctrl;
+                            Context ctxI = (Context) XposedHelpers.getObjectField(param.thisObject, "mContext");
+                            sSystemCtx = ctxI;
+                            if (ctxI != null) {
+                                ctxI.getContentResolver().registerContentObserver(
+                                        Settings.Global.getUriFor(KEY_BAR_SHOWN), false,
+                                        new ContentObserver(new Handler(Looper.getMainLooper())) {
+                                            @Override
+                                            public void onChange(boolean self) {
+                                                applyBarTransient();
+                                            }
+                                        });
+                                XposedBridge.log(TAG + ": bar_shown observer installed (init)");
+                            }
+                        } catch (Throwable t4) {
+                            XposedBridge.log(TAG + ": pwm init hook failed: " + t4);
+                        }
+                    }
+                });
+                ni++;
+            }
+            XposedBridge.log(TAG + ": pwm init hooked x" + ni);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook pwm init failed: " + t);
+        }
+        // 返回键修复: 让注入的 BACK 键能到达应用(action PASS_TO_USER)
+        try {
+            Class<?> pwmK = XposedHelpers.findClass(
+                    "com.android.server.policy.PhoneWindowManager", lp.classLoader);
+            int nk = 0;
+            for (Method m : pwmK.getDeclaredMethods()) {
+                if (!"interceptKeyBeforeQueueing".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 2) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object ev = param.args[0];
+                            if (!(ev instanceof android.view.KeyEvent)) return;
+                            if (((android.view.KeyEvent) ev).getKeyCode()
+                                    != android.view.KeyEvent.KEYCODE_BACK) return;
+                            Context c = sSystemCtx;
+                            if (c == null || !backFixOn(c)) return;
+                            Object r = param.getResult();
+                            if (r instanceof Integer) {
+                                param.setResult(((Integer) r) | 1); // ACTION_PASS_TO_USER
+                                XposedBridge.log(TAG + ": back pass-through " + r);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                nk++;
+            }
+            XposedBridge.log(TAG + ": interceptKeyBeforeQueueing hooked x" + nk);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook interceptKey failed: " + t);
+        }
+        // v3.0: 移除了 PhoneWindowManager.adjustSystemUiVisibilityLw 的"剥掉
+        // FULLSCREEN/IMMERSIVE"hook —— 它会把所有应用强制变成非全屏。
+        // 现在全屏应用可以正常隐藏状态栏, 状态栏的常驻由下面的 hideLw 拦截保证。
+
+        // 拦截 WMS 对状态栏窗口执行的 hideLw。
+        // 注意: 该 ROM 的 hideLw 返回 boolean, 早期版本 setResult(null) 会让 YAHFA
+        // 拆箱 null 抛 NPE, 打断 performSurfacePlacement, 造成整机卡顿。
+        try {
+            Class<?> ws = XposedHelpers.findClass("com.android.server.wm.WindowState", lp.classLoader);
+            int n = 0;
+            for (final Method m : ws.getDeclaredMethods()) {
+                if (!"hideLw".equals(m.getName())) continue;
+                final Class<?> rt = m.getReturnType();
+                if (rt != void.class && rt != boolean.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object attrs = XposedHelpers.callMethod(param.thisObject, "getAttrs");
+                            int type = XposedHelpers.getIntField(attrs, "type");
+                            // TYPE_STATUS_BAR=2000, TYPE_NAVIGATION_BAR=2019
+                            if (type == 2000 || type == 2019) {
+                                param.setResult(rt == boolean.class ? Boolean.FALSE : null);
+                                int hits = ++sHideLwHits;
+                                if (hits % 200 == 0) {
+                                    XposedBridge.log(TAG + ": hideLw intercepted x" + hits);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+                XposedBridge.log(TAG + ": WindowState.hideLw hooked ret=" + rt.getSimpleName());
+            }
+            XposedBridge.log(TAG + ": WindowState.hideLw hooked x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook WindowState.hideLw failed: " + t);
+        }
+    }
+
+    /* ---------------- 启动器侧: 屏蔽 XTC 下拉 ---------------- */
+
+    private void hookLauncher(XC_LoadPackage.LoadPackageParam lp) {
+        // XTC 的锁屏/充电窗口(type 2002, 320x360, gravity TOP|LEFT)没有
+        // FLAG_LAYOUT_IN_SCREEN, 会被状态栏 inset 下移(实测 y=30), 顶部露出
+        // 后面的 launcher 界面 -> 「顶上空着一条」。这里给它补上该 flag。
+        try {
+            Class<?> wmi = XposedHelpers.findClass(
+                    "android.view.WindowManagerImpl", lp.classLoader);
+            int n = 0;
+            for (Method m : wmi.getDeclaredMethods()) {
+                if (!"addView".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 2 || p[0] != View.class
+                        || !ViewGroup.LayoutParams.class.isAssignableFrom(p[1])) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object o = param.args[1];
+                            if (!(o instanceof WindowManager.LayoutParams)) return;
+                            WindowManager.LayoutParams w = (WindowManager.LayoutParams) o;
+                            if (w.type == 2002 && w.gravity == 0x33
+                                    && w.width >= 300 && w.height >= 340) {
+                                w.flags |= 0x100; // FLAG_LAYOUT_IN_SCREEN
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": keyguard window fullscreen hooked x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": keyguard window hook failed: " + t);
+        }
+
+        // 真正决定"能不能下拉"的是 FrameViewGroup.setForbidPullDown:
+        //   onTouchEvent 里 (f2 >= j && !forbidPullDown) 才允许下拉。
+        // 真实类名是 com.xtc.i3launcher.module.home.page.widget.FrameViewGroup
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.xtc.i3launcher.module.home.page.widget.FrameViewGroup", lp.classLoader,
+                    "setForbidPullDown", boolean.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                sFrameViewGroup = new WeakReference<Object>(param.thisObject);
+                                registerBlockObserver(param.thisObject);
+                                if (launcherNativeEnabled(param.thisObject)) {
+                                    // 桌面用原生控制中心: 必须放行 XTC 的下拉手势
+                                    param.args[0] = Boolean.FALSE;
+                                } else if (blockXtcEnabled(param.thisObject)) {
+                                    param.args[0] = Boolean.TRUE;
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": FrameViewGroup.setForbidPullDown hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook FrameViewGroup failed: " + t);
+        }
+
+        // 桌面下拉 -> 原生(Android)控制中心:
+        //   XTC 下拉进入 state=1(PULL_DOWN_OPEN_ING) 时拦掉它自己的动画,
+        //   改为调用 statusbar 服务展开系统控制中心(不再展开我们注入的状态栏)。
+        try {
+            Class<?> fvg = XposedHelpers.findClass(
+                    "com.xtc.i3launcher.module.home.page.widget.FrameViewGroup", lp.classLoader);
+            int hooked = 0;
+            for (Method m : fvg.getDeclaredMethods()) {
+                if (!"setFrameViewState".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 1 || p[0] != int.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            int state = (Integer) param.args[0];
+                            if (state != 1) return; // 1 = PULL_DOWN_OPEN_ING
+                            if (!launcherNativeEnabled(param.thisObject)) return;
+                            param.setResult(null); // 阻止 XTC 进入自己的下拉状态
+                            long now = System.currentTimeMillis();
+                            if (now - sLastLauncherExpand < 800) return;
+                            sLastLauncherExpand = now;
+                            final Context ctx = (Context) XposedHelpers.callMethod(
+                                    param.thisObject, "getContext");
+                            // 手势还没结束时展开面板会被面板当成收起手势, 延后一点再展开
+                            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    expandSystemPanel(ctx);
+                                }
+                            }, 260);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                hooked++;
+            }
+            XposedBridge.log(TAG + ": FrameViewGroup.setFrameViewState hooked x" + hooked);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook setFrameViewState failed: " + t);
+        }
+
+        // 桌面前后台标记: 供 SystemUI 侧在桌面时隐藏注入栏(窗口高度 0)
+        try {
+            Class<?> ha = XposedHelpers.findClass(
+                    "com.xtc.i3launcher.module.home.view.activity.HomeActivity", lp.classLoader);
+            for (Method m : ha.getDeclaredMethods()) {
+                String name = m.getName();
+                if (!"onResume".equals(name) && !"onPause".equals(name)) continue;
+                final boolean fg = "onResume".equals(name);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Context ctx = (Context) param.thisObject;
+                            Settings.Global.putInt(ctx.getContentResolver(),
+                                    KEY_LAUNCHER_FG, fg ? 1 : 0);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": HomeActivity onResume/onPause hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook HomeActivity failed: " + t);
+        }
+
+        // 兼容旧入口(若某些版本仍有该方法)
+        try {
+            Class<?> pdf = XposedHelpers.findClass("com.xtc.i3launcher.frame.PullDownFragment", lp.classLoader);
+            int n = 0;
+            for (Method m : pdf.getDeclaredMethods()) {
+                if (!"setForbidPullDown".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (blockXtcEnabled(param.thisObject) && param.args.length > 0) {
+                                param.args[0] = Boolean.TRUE;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            if (n > 0) XposedBridge.log(TAG + ": PullDownFragment hooked x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook PullDownFragment failed: " + t);
+        }
+    }
+
+    // launcher 侧设置缓存: 每次调用都查 Settings 有较大开销, 缓存 2 秒
+    private static volatile int sBlockXtcCache = -1;
+    private static volatile long sBlockXtcCacheAt = 0;
+    private static volatile int sNativeCache = -1;
+    private static volatile long sNativeCacheAt = 0;
+
+    private static boolean launcherNativeEnabled(Object view) {
+        long now = System.currentTimeMillis();
+        if (sNativeCache >= 0 && now - sNativeCacheAt < 2000) {
+            return sNativeCache == 1;
+        }
+        int v = 1;
+        try {
+            Context ctx = (Context) XposedHelpers.callMethod(view, "getContext");
+            if (ctx != null) {
+                v = Settings.Global.getInt(ctx.getContentResolver(), KEY_LAUNCHER_NATIVE, 1);
+            }
+        } catch (Throwable t) {
+            v = 1;
+        }
+        sNativeCache = v;
+        sNativeCacheAt = now;
+        return v == 1;
+    }
+
+    /** 直接展开系统(Android)控制中心, 不经过我们注入的状态栏 */
+    private static void expandSystemPanel(Context ctx) {
+        if (ctx == null) return;
+        try {
+            Object sm = ctx.getSystemService("statusbar");
+            try {
+                XposedHelpers.callMethod(sm, "expandNotificationsPanel");
+            } catch (Throwable t1) {
+                XposedHelpers.callMethod(sm, "expandPanels");
+            }
+            XposedBridge.log(TAG + ": launcher pull-down -> system panel");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": launcher expandPanel failed: " + t);
+        }
+    }
+
+    private static boolean blockXtcEnabled(Object view) {
+        long now = System.currentTimeMillis();
+        if (sBlockXtcCache >= 0 && now - sBlockXtcCacheAt < 2000) {
+            return sBlockXtcCache == 1;
+        }
+        int v = 1;
+        try {
+            Context ctx = (Context) XposedHelpers.callMethod(view, "getContext");
+            if (ctx != null) {
+                v = Settings.Global.getInt(ctx.getContentResolver(), KEY_BLOCK_XTC, 1);
+            }
+        } catch (Throwable t) {
+            v = 1; // 读不到配置时按开启处理
+        }
+        sBlockXtcCache = v;
+        sBlockXtcCacheAt = now;
+        return v == 1;
+    }
+
+    /** 注册设置监听: 开关切换后立即应用到 launcher(无需重启) */
+    private static void registerBlockObserver(Object viewGroup) {
+        if (sBlockObserverReady) return;
+        try {
+            Context ctx = (Context) XposedHelpers.callMethod(viewGroup, "getContext");
+            if (ctx == null) return;
+            Context app = ctx.getApplicationContext();
+            if (app == null) app = ctx;
+            sLauncherCtx = app;
+            sBlockObserverReady = true;
+            ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    applyBlockSetting();
+                }
+            };
+            app.getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor(KEY_BLOCK_XTC), false, observer);
+            applyBlockSetting();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": register block observer failed: " + t);
+        }
+    }
+
+    private static void applyBlockSetting() {
+        Object vg = sFrameViewGroup.get();
+        Context ctx = sLauncherCtx;
+        if (vg == null || ctx == null) return;
+        try {
+            boolean block = Settings.Global.getInt(ctx.getContentResolver(), KEY_BLOCK_XTC, 1) == 1;
+            XposedHelpers.callMethod(vg, "setForbidPullDown", block);
+            sBlockXtcCache = block ? 1 : 0;
+            sBlockXtcCacheAt = System.currentTimeMillis();
+            XposedBridge.log(TAG + ": launcher pull-down blocked=" + block);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /* ---------------- Settings 侧: 偏好加载兜底 ---------------- */
+
+    /**
+     * 该 ROM 的「默认应用」页(Lineage AdvancedAppsActivity)里有一个
+     * LineagePartsPreference(part=weather_settings), 但 ROM 没有这个部件,
+     * 构造函数抛 "Part not found", 导致整页 inflate 失败、Settings 崩溃。
+     * 这里在 PreferenceInflater.createItem 上兜底: 构造失败就放一个隐藏的空 Preference。
+     */
+    private void hookSettings(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> inflater = XposedHelpers.findClass(
+                    "android.support.v7.preference.PreferenceInflater", lp.classLoader);
+            Method target = null;
+            for (Method m : inflater.getDeclaredMethods()) {
+                if (!"createItem".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 3 && p[0] == String.class && p[1] == String[].class
+                        && p[2] == android.util.AttributeSet.class) {
+                    target = m;
+                    break;
+                }
+            }
+            if (target == null) {
+                XposedBridge.log(TAG + ": PreferenceInflater.createItem not found");
+                return;
+            }
+            XposedBridge.hookMethod(target, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (sSettingsInvokeBroken) return;
+                    try {
+                        Object pref = XposedBridge.invokeOriginalMethod(
+                                param.method, param.thisObject, param.args);
+                        param.setResult(pref);
+                    } catch (UnsupportedOperationException uoe) {
+                        sSettingsInvokeBroken = true;
+                    } catch (Throwable t) {
+                        try {
+                            Context ctx = (Context) XposedHelpers.getObjectField(
+                                    param.thisObject, "mContext");
+                            Class<?> prefCls = XposedHelpers.findClass(
+                                    "android.support.v7.preference.Preference",
+                                    param.method.getDeclaringClass().getClassLoader());
+                            Object stub = XposedHelpers.newInstance(prefCls, ctx);
+                            XposedHelpers.callMethod(stub, "setVisible", false);
+                            param.setResult(stub);
+                            XposedBridge.log(TAG + ": preference stub for "
+                                    + param.args[0] + " (cause: " + t.getMessage() + ")");
+                        } catch (Throwable t2) {
+                            XposedBridge.log(TAG + ": preference stub failed: " + t2);
+                        }
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": PreferenceInflater.createItem guarded");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook settings failed: " + t);
+        }
+
+        // 「默认应用」页里 "助手和语音输入" 行会通过 AssistUtils 取 search 服务,
+        // 而该 ROM 没有 search 服务 -> ServiceNotFoundException -> 整页崩溃。
+        // 这里兜底: 任何默认应用行刷新失败, 就把该行标成"不可用", 不让页面崩掉。
+        try {
+            Class<?> ctrl = XposedHelpers.findClass(
+                    "com.android.settings.applications.defaultapps.DefaultAppPreferenceController",
+                    lp.classLoader);
+            Method update = null;
+            for (Method m : ctrl.getDeclaredMethods()) {
+                if (!"updateState".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 1) {
+                    update = m;
+                    break;
+                }
+            }
+            if (update != null) {
+                XposedBridge.hookMethod(update, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (sSettingsInvokeBroken) return;
+                        try {
+                            Object r = XposedBridge.invokeOriginalMethod(
+                                    param.method, param.thisObject, param.args);
+                            param.setResult(r);
+                        } catch (UnsupportedOperationException uoe) {
+                            sSettingsInvokeBroken = true;
+                        } catch (Throwable t) {
+                            try {
+                                Object pref = param.args[0];
+                                XposedHelpers.callMethod(pref, "setSummary", "不可用（系统服务缺失）");
+                                XposedHelpers.callMethod(pref, "setEnabled", false);
+                                XposedBridge.log(TAG + ": default app row degraded: "
+                                        + t.getMessage());
+                            } catch (Throwable ignored) {
+                            }
+                            param.setResult(null);
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": DefaultAppPreferenceController.updateState guarded");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook default app controller failed: " + t);
+        }
+    }
+
+    /* ---------------- SystemUI 侧 ---------------- */
+
+    private void hookSystemUI(XC_LoadPackage.LoadPackageParam lp) {
+        // 0. 面板展开入口: 展开期间暂停"隐藏态强制 0 高度", 否则展开动画会被卡住
+        try {
+            Class<?> cq = XposedHelpers.findClass(
+                    "com.android.systemui.statusbar.CommandQueue", lp.classLoader);
+            int n = 0;
+            for (Method m : cq.getDeclaredMethods()) {
+                if (!"animateExpandNotificationsPanel".equals(m.getName())
+                        && !"animateExpandSettingsPanel".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        sForceSuspendUntil = android.os.SystemClock.uptimeMillis() + 3000;
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": CommandQueue expand hooked x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook CommandQueue failed: " + t);
+        }
+
+        // 手势模式下: 阻止 SystemUI 创建三键导航栏窗口(ty=2019)
+        try {
+            Class<?> wmi = XposedHelpers.findClass(
+                    "android.view.WindowManagerImpl", lp.classLoader);
+            for (final Method m : wmi.getDeclaredMethods()) {
+                if (!"addView".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 2 || p[0] != View.class
+                        || !ViewGroup.LayoutParams.class.isAssignableFrom(p[1])) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object o = param.args[1];
+                            if (!(o instanceof WindowManager.LayoutParams)) return;
+                            WindowManager.LayoutParams w = (WindowManager.LayoutParams) o;
+                            if (w.type != 2019) return;
+                            Context c = (Context) XposedHelpers.callMethod(param.args[0], "getContext");
+                            if (c != null && gestureNavEnabled(c) && !navMode3Key(c)) {
+                                param.setResult(null);
+                                XposedBridge.log(TAG + ": nav bar window blocked (gesture mode)");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": systemui nav bar addView guarded");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook systemui addView failed: " + t);
+        }
+        // 1. 清除 policy_control
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "com.android.systemui.SystemUIApplication", lp.classLoader,
+                    "onCreate",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Context ctx = (Context) param.thisObject;
+                                ContentResolver cr = ctx.getContentResolver();
+                                String cur = Settings.Global.getString(cr, "policy_control");
+                                if (cur != null && cur.length() > 0) {
+                                    Settings.Global.putString(cr, "policy_control", null);
+                                    XposedBridge.log(TAG + ": policy_control cleared (was: " + cur + ")");
+                                }
+                                installVolumePanel(ctx);
+                                installTopStrip(ctx);
+                                installBackGesture(ctx);
+                                installGestureNav(ctx);
+                                installTopSwipeReceiver(ctx);
+                                hookNavigationBarView(lp);
+                                applyNavMode();
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + ": clear policy_control failed: " + t);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook SystemUIApplication failed: " + t);
+        }
+
+        // 2. 强制窗口高度 + 注入内容
+        try {
+            Class<?> swm = XposedHelpers.findClass(
+                    "com.android.systemui.statusbar.phone.StatusBarWindowManager", lp.classLoader);
+            boolean hooked = false;
+            for (final Method m : swm.getDeclaredMethods()) {
+                if ("add".equals(m.getName())) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 2 && View.class.isAssignableFrom(pts[0]) && pts[1] == int.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    param.args[1] = BAR_HEIGHT_PX;
+                                } catch (Throwable ignored) {
+                                }
+                            }
+
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    View v = (View) param.args[0];
+                                    v.setVisibility(View.VISIBLE);
+                                    injectStatusBarContent(v);
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + ": inject content failed: " + t);
+                                }
+                            }
+                        });
+                        hooked = true;
+                        XposedBridge.log(TAG + ": StatusBarWindowManager.add hooked");
+                    }
+                } else if ("setBarHeight".equals(m.getName())) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length == 1 && pts[0] == int.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    int v = (Integer) param.args[0];
+                                    int max = screenHeight();
+                                    // 窗口高度只做"不得超过屏幕"的保护(面板间隙由 applyGapCompression 处理)
+                                    if (v < 0 || v > max) {
+                                        param.args[0] = max;
+                                        return;
+                                    }
+                                    PeekController c = sController;
+                                    if (c == null || c.isPanelOpen()) return;
+                                    // 隐藏状态下强制回到 desiredHeight(有手柄时为 0),
+                                    // 否则 XTC 会自己把窗口设成 48px, 变成一条不可见的拦截带
+                                    if (!c.isShown() && v <= BAR_HEIGHT_PX
+                                            && android.os.SystemClock.uptimeMillis() >= sForceSuspendUntil) {
+                                        if (v != c.desiredHeight()) {
+                                            param.args[0] = c.desiredHeight();
+                                        }
+                                        return;
+                                    }
+                                    // 只在 XTC 把窗口彻底收起(v<=0)时补回最小高度
+                                    if (v <= 0) {
+                                        param.args[0] = c.desiredHeight();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        });
+                        XposedBridge.log(TAG + ": StatusBarWindowManager.setBarHeight hooked");
+                    }
+                }
+            }
+            if (!hooked) {
+                XposedBridge.log(TAG + ": StatusBarWindowManager.add(View,int) not found!");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook StatusBarWindowManager failed: " + t);
+        }
+
+        // 2.5 窗口布局兜底: 只对状态栏窗口做高度上限保护
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "android.view.WindowManagerImpl", lp.classLoader,
+                    "updateViewLayout", View.class, ViewGroup.LayoutParams.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                if (sStatusBarRoot == null || param.args[0] != sStatusBarRoot) return;
+                                Object a1 = param.args[1];
+                                if (a1 instanceof WindowManager.LayoutParams) {
+                                    WindowManager.LayoutParams wlp =
+                                            (WindowManager.LayoutParams) a1;
+                                    int max = screenHeight();
+                                    PeekController c = sController;
+                                    if (c != null && !c.isShown() && !c.isPanelOpen() && wlp.height <= BAR_HEIGHT_PX
+                                            && android.os.SystemClock.uptimeMillis() >= sForceSuspendUntil) {
+                                        // 隐藏状态: 窗口高度强制回 desiredHeight(有手柄时为 0)
+                                        int dh = c.desiredHeight();
+                                        if (wlp.height != dh) {
+                                            wlp.height = dh;
+                                        }
+                                    } else if (wlp.height < 0 || wlp.height > max) {
+                                        wlp.height = max;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": WindowManagerImpl.updateViewLayout hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook WindowManagerImpl failed: " + t);
+        }
+
+        // 3. 面板开合同步: 只在展开/关闭状态跳变时处理
+        try {
+            Class<?> pb = XposedHelpers.findClass("com.android.systemui.statusbar.phone.PanelBar", lp.classLoader);
+            int n = 0;
+            for (Method m : pb.getDeclaredMethods()) {
+                if (!"panelExpansionChanged".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    private boolean lastOpen = false;
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (sController == null) return;
+                            float frac = (Float) param.args[0];
+                            boolean expanded = (Boolean) param.args[1];
+                            boolean open = expanded || frac > 0.02f;
+                            if (open != lastOpen) {
+                                lastOpen = open;
+                                if (open) {
+                                    sController.onPanelOpen();
+                                } else {
+                                    sController.onPanelClosed();
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": PanelBar.panelExpansionChanged hooked x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook PanelBar failed: " + t);
+        }
+
+        // 6. 主题兜底: 该 ROM 的 SystemUI 主题里 colorAccent 是 ?attr/colorAccent
+        //    自引用, 解析不出具体颜色, 任何用到 ?colorAccent 的布局(详情行、编辑面板
+        //    磁贴行)在 inflate 时都会抛 "Failed to resolve attribute"。
+        //    在两处兜底: Resources.getColorStateList(精确命中 colorAccent) 和
+        //    TypedArray.getColorStateList(任何解析失败都退回一个默认颜色)。
+        try {
+            XposedHelpers.findAndHookMethod(
+                    "android.content.res.Resources", lp.classLoader,
+                    "getColorStateList", int.class, android.content.res.Resources.Theme.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object a0 = param.args[0];
+                                if (a0 instanceof Integer && ((Integer) a0) == COLOR_ACCENT_ATTR) {
+                                    param.setResult(ColorStateList.valueOf(ACCENT_FALLBACK));
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": Resources.getColorStateList(colorAccent) guarded");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook Resources.getColorStateList failed: " + t);
+        }
+
+        try {
+            Class<?> ta = XposedHelpers.findClass("android.content.res.TypedArray", lp.classLoader);
+            Method gcs = null;
+            for (Method m : ta.getDeclaredMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if ("getColorStateList".equals(m.getName()) && p.length == 1 && p[0] == int.class) {
+                    gcs = m;
+                    break;
+                }
+            }
+            if (gcs != null) {
+                XposedBridge.hookMethod(gcs, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (sTypedArrayBroken) return;
+                        try {
+                            Object v = XposedBridge.invokeOriginalMethod(
+                                    param.method, param.thisObject, param.args);
+                            param.setResult(v);
+                        } catch (UnsupportedOperationException uoe) {
+                            sTypedArrayBroken = true;
+                        } catch (Throwable t) {
+                            param.setResult(ColorStateList.valueOf(ACCENT_FALLBACK));
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": TypedArray.getColorStateList guarded");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook TypedArray.getColorStateList failed: " + t);
+        }
+
+        // 4. 崩溃兜底 A: 磁贴构造保护。
+        //    ROM 的 stock 列表里有 LineageOS 的 livedisplay, 但对应资源数组
+        //    (0x3f050007) 不存在, LiveDisplayTile 构造会抛 NotFound;
+        //    而 TileQueryHelper.addStockTiles 没有 try/catch, 直接崩 SystemUI。
+        try {
+            Class<?> qf = XposedHelpers.findClass(
+                    "com.android.systemui.qs.tileimpl.QSFactoryImpl", lp.classLoader);
+            Method createTile = null;
+            for (Method m : qf.getDeclaredMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if ("createTile".equals(m.getName()) && p.length == 1 && p[0] == String.class) {
+                    createTile = m;
+                    break;
+                }
+            }
+            if (createTile != null) {
+                XposedBridge.hookMethod(createTile, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        String spec = (param.args[0] instanceof String)
+                                ? (String) param.args[0] : null;
+                        if (spec != null && spec.startsWith("livedisplay")) {
+                            param.setResult(null);
+                            return;
+                        }
+                        if (sInvokeOriginalBroken) return;
+                        try {
+                            Object tile = XposedBridge.invokeOriginalMethod(
+                                    param.method, param.thisObject, param.args);
+                            param.setResult(tile);
+                        } catch (UnsupportedOperationException uoe) {
+                            sInvokeOriginalBroken = true;
+                            XposedBridge.log(TAG + ": invokeOriginalMethod unsupported, fallback");
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + ": tile '" + spec + "' skipped: " + t);
+                            param.setResult(null);
+                        }                    }
+                });
+                XposedBridge.log(TAG + ": QSFactoryImpl.createTile guarded");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook QSFactoryImpl failed: " + t);
+        }
+
+        // 5. 崩溃兜底 B: WiFi/蓝牙详情列表的行布局(qs_detail_item)在 inflate 时
+        //    会因为主题里 ?android:attr/colorAccent 解析失败抛 InflateException。
+        //    先走原始 inflate, 失败则用等价的自建行(Adapter 只认 icon/title/summary 三个 id)。
+        try {
+            Class<?> li = XposedHelpers.findClass("android.view.LayoutInflater", lp.classLoader);
+            Method inflate3 = null;
+            for (Method m : li.getDeclaredMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if ("inflate".equals(m.getName()) && p.length == 3
+                        && p[0] == int.class && ViewGroup.class.isAssignableFrom(p[1])
+                        && p[2] == boolean.class) {
+                    inflate3 = m;
+                    break;
+                }
+            }
+            if (inflate3 != null) {
+                XposedBridge.hookMethod(inflate3, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (sQsDetailItemLayout == 0) return;
+                            Object a0 = param.args[0];
+                            if (!(a0 instanceof Integer) || ((Integer) a0) != sQsDetailItemLayout) {
+                                return;
+                            }
+                            if (!sInvokeOriginalBroken) {
+                                try {
+                                    Object v = XposedBridge.invokeOriginalMethod(
+                                            param.method, param.thisObject, param.args);
+                                    param.setResult(v);
+                                    return;
+                                } catch (UnsupportedOperationException uoe) {
+                                    sInvokeOriginalBroken = true;
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + ": qs_detail_item inflate failed, fallback");
+                                }
+                            }
+                            param.setResult(buildDetailRow((ViewGroup) param.args[1]));
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": LayoutInflater(qs_detail_item) guarded, layoutId="
+                        + sQsDetailItemLayout);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook LayoutInflater failed: " + t);
+        }
+    }
+
+    /** qs_detail_item 的等价兜底行: Adapter 只取 android.R.id.icon/title/summary */
+    private static View buildDetailRow(ViewGroup parent) {
+        try {
+            Context ctx = parent != null ? parent.getContext() : null;
+            if (ctx == null) return null;
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(24, 16, 24, 16);
+            row.setMinimumHeight(96);
+
+            ImageView icon = new ImageView(ctx);
+            icon.setId(android.R.id.icon);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(48, 48);
+            ilp.rightMargin = 16;
+            row.addView(icon, ilp);
+
+            LinearLayout texts = new LinearLayout(ctx);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            TextView title = new TextView(ctx);
+            title.setId(android.R.id.title);
+            title.setTextColor(0xFFFFFFFF);
+            title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 26f);
+            TextView summary = new TextView(ctx);
+            summary.setId(android.R.id.summary);
+            summary.setTextColor(0xFF9E9E9E);
+            summary.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 20f);
+            texts.addView(title);
+            texts.addView(summary);
+            row.addView(texts, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            // Adapter 还会找 android.R.id.icon2(断开按钮), 缺了会 NPE
+            ImageView icon2 = new ImageView(ctx);
+            icon2.setId(android.R.id.icon2);
+            icon2.setVisibility(View.GONE);
+            row.addView(icon2, new LinearLayout.LayoutParams(48, 48));
+            return row;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /* ---------------- 音量面板(自绘 overlay) ---------------- */
+
+    /** ROM 没有可用的 VolumeUI, 这里自己在 SystemUI 里画一个音量面板 */
+    private static void installVolumePanel(final Context ctx) {
+        if (sVolumePanel != null) return;
+        try {
+            final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            LinearLayout box = new LinearLayout(ctx);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(28, 16, 28, 16);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0xE6000000);
+            bg.setCornerRadius(24f);
+            box.setBackground(bg);
+
+            TextView label = new TextView(ctx);
+            label.setText("音量");
+            label.setTextColor(0xFFFFFFFF);
+            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 20f);
+
+            ProgressBar bar = new ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(15);
+            bar.setProgress(0);
+
+            TextView pct = new TextView(ctx);
+            pct.setTextColor(0xFF9E9E9E);
+            pct.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 18f);
+
+            box.addView(label);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    220, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.topMargin = 8;
+            blp.bottomMargin = 8;
+            box.addView(bar, blp);
+            box.addView(pct);
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    2006, // TYPE_SYSTEM_OVERLAY
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.CENTER;
+            wm.addView(box, lp);
+            box.setVisibility(View.GONE);
+
+            sVolumePanel = box;
+            sVolumeBar = bar;
+            sVolumePct = pct;
+            sVolumeLabel = label;
+            sVolumeHandler = new Handler(Looper.getMainLooper());
+            sHideVolume = new Runnable() {
+                @Override
+                public void run() {
+                    View p = sVolumePanel;
+                    if (p != null) p.setVisibility(View.GONE);
+                }
+            };
+
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    try {
+                        int type = intent.getIntExtra(
+                                "android.media.EXTRA_VOLUME_STREAM_TYPE", -1);
+                        int value = intent.getIntExtra(
+                                "android.media.EXTRA_VOLUME_STREAM_VALUE", -1);
+                        if (type < 0 || value < 0) return;
+                        showVolume(type, value);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+            ctx.registerReceiver(receiver,
+                    new IntentFilter("android.media.VOLUME_CHANGED_ACTION"));
+            XposedBridge.log(TAG + ": volume panel installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": install volume panel failed: " + t);
+        }
+    }
+
+    private static void showVolume(int stream, int value) {
+        ProgressBar bar = sVolumeBar;
+        View panel = sVolumePanel;
+        Handler h = sVolumeHandler;
+        if (bar == null || panel == null || h == null) return;
+        try {
+            int max = 15;
+            try {
+                Context ctx = panel.getContext();
+                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) max = Math.max(1, am.getStreamMaxVolume(stream));
+            } catch (Throwable ignored) {
+            }
+            bar.setMax(max);
+            bar.setProgress(Math.min(value, max));
+            TextView pct = sVolumePct;
+            if (pct != null) {
+                pct.setText(Math.round(value * 100f / Math.max(1, max)) + "%");
+            }
+            TextView label = sVolumeLabel;
+            if (label != null) {
+                label.setText(streamName(stream));
+            }
+            panel.setVisibility(View.VISIBLE);
+            h.removeCallbacks(sHideVolume);
+            h.postDelayed(sHideVolume, 1600);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String streamName(int stream) {
+        switch (stream) {
+            case AudioManager.STREAM_MUSIC:
+                return "媒体音量";
+            case AudioManager.STREAM_RING:
+                return "铃声音量";
+            case AudioManager.STREAM_NOTIFICATION:
+                return "通知音量";
+            case AudioManager.STREAM_ALARM:
+                return "闹钟音量";
+            case AudioManager.STREAM_VOICE_CALL:
+                return "通话音量";
+            case AudioManager.STREAM_SYSTEM:
+                return "系统音量";
+            default:
+                return "音量";
+        }
+    }
+
+    /* ---------------- 顶部中间下拉手柄 ---------------- */
+
+    /**
+     * 方案 A: 状态栏窗口常态 0 高度(不拦顶部整条边),
+     * 另建一个 88x26 的小 overlay(中间一条半透明圆角短线)只接收这块的触摸。
+     */
+    private static void installHandle(final Context ctx) {
+        if (sHandleView != null) return;
+        try {
+            final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            LinearLayout wrap = new LinearLayout(ctx);
+            wrap.setGravity(Gravity.CENTER);
+
+            View line = new View(ctx);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0x99FFFFFF);
+            bg.setCornerRadius(3f);
+            line.setBackground(bg);
+            wrap.addView(line, new LinearLayout.LayoutParams(56, 6));
+
+            wrap.setOnTouchListener(new View.OnTouchListener() {
+                private float downY;
+                private boolean moved;
+                private boolean expanded;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    PeekController c = sController;
+                    if (c == null) return false;
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downY = e.getRawY();
+                            moved = false;
+                            expanded = false;
+                            c.onUserTouchStart();
+                            return true;
+                        case MotionEvent.ACTION_MOVE:
+                            float dy = e.getRawY() - downY;
+                            if (dy > 6 && !moved) {
+                                moved = true;
+                                c.show(true); // 唤出状态栏(4s 后自动隐藏)
+                            }
+                            return true;
+                        case MotionEvent.ACTION_UP:
+                            float upDy = e.getRawY() - downY;
+                            if (!moved) {
+                                c.show(true); // 单击手柄: 短暂显示
+                            } else {
+                                // 分两次拉: 拉手只负责唤出状态栏, 展开交给第二次手势
+                                c.onUserTouchEnd();
+                            }
+                            return true;
+                        case MotionEvent.ACTION_CANCEL:
+                            c.onUserTouchEnd();
+                            return true;
+                    }
+                    return false;
+                }
+            });
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    88, 26,
+                    2003, // TYPE_SYSTEM_ALERT (可触摸)
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            lp.y = 4;
+            wm.addView(wrap, lp);
+            sHandleView = wrap;
+            sHandleOk = true;
+            if (sLauncherNative && sLauncherForeground) {
+                wrap.setVisibility(View.GONE);
+            }
+            XposedBridge.log(TAG + ": handle installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": install handle failed: " + t);
+            sHandleOk = false;
+        }
+    }
+
+    /* ---------------- Chrome 适配 ---------------- */
+
+    /**
+     * Chrome 134 在这块表上:
+     *  1) 系统密度 320dpi, Chrome 的 UI 按 2x 渲染, 320px 宽的屏幕上巨大;
+     *  2) 该 ROM 没有 shortcut 系统服务, ShortcutManager 为 null,
+     *     Chrome 启动后空闲任务调用 addDynamicShortcuts 直接 NPE。
+     * 这里把 Chrome 的 Configuration 密度改成 160dpi(1x), 并吞掉那个空闲任务异常。
+     */
+    private void hookChrome(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> idle = XposedHelpers.findClass("io0", lp.classLoader);
+            int n = 0;
+            for (Method m : idle.getDeclaredMethods()) {
+                if (!"run".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object r = XposedBridge.invokeOriginalMethod(
+                                    param.method, param.thisObject, param.args);
+                            param.setResult(r);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + ": chrome shortcut task swallowed: " + t);
+                            param.setResult(null);
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": chrome shortcut idle guarded x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": chrome shortcut hook failed: " + t);
+        }
+    }
+
+    /* ---------------- 顶部触摸触发条(可靠触发) ---------------- */
+
+    private static volatile View sTopStrip;
+
+    private static void installTopStrip(final Context ctx) {
+        if (sTopStrip != null) return;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            View strip = new View(ctx);
+            strip.setBackgroundColor(0x01000000);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    screenWidth(), Math.max(4, Math.min(16, sTriggerHeight)), 2003,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
+            lp.x = 0;
+            lp.y = 0;
+            strip.setOnTouchListener(new View.OnTouchListener() {
+                private float downY;
+                private boolean shownOnce;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    PeekController pc = sController;
+                    if (pc == null) return false;
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downY = e.getRawY();
+                            shownOnce = false;
+                            pc.onUserTouchStart();
+                            return true;
+                        case MotionEvent.ACTION_MOVE: {
+                            float dy = e.getRawY() - downY;
+                            if (!shownOnce && dy > 6) {
+                                shownOnce = true;
+                                pc.show(false);
+                                refreshTopStrip();
+                            }
+                            return true;
+                        }
+                        case MotionEvent.ACTION_UP:
+                            pc.onUserTouchEnd();
+                            refreshTopStrip();
+                            return true;
+                        case MotionEvent.ACTION_CANCEL:
+                            pc.onUserTouchEnd();
+                            refreshTopStrip();
+                            return true;
+                    }
+                    return false;
+                }
+            });
+            wm.addView(strip, lp);
+            sTopStrip = strip;
+            refreshTopStrip();
+            XposedBridge.log(TAG + ": top strip installed h=" + sTriggerHeight);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": install top strip failed: " + t);
+        }
+    }
+
+    private static void refreshTopStrip() {
+        View v = sTopStrip;
+        if (v == null) return;
+        try {
+            boolean hide = sController != null && (sController.isShown() || sController.isDesktopHidden());
+            v.setVisibility(hide ? View.GONE : View.VISIBLE);
+        } catch (Throwable ignored) {
+        }
+    }
+    /* ---------------- 独立 overlay 状态栏(不依赖系统 StatusBar 窗口) ---------------- */
+
+    private static volatile android.widget.LinearLayout sOverlayBar;
+    private static volatile TextView sOverlayClock;
+    private static volatile TextView sOverlayBatt;
+    private static volatile Handler sOverlayHandler;
+    private static volatile Runnable sOverlayHide;
+
+    private static void installOverlayBar(final Context ctx) {
+        if (sOverlayBar != null) return;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            android.widget.LinearLayout row = new android.widget.LinearLayout(ctx);
+            row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(16, 0, 16, 0);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0xCC000000);
+            row.setBackground(bg);
+
+            TextView clock = new TextView(ctx);
+            clock.setTextColor(0xFFFFFFFF);
+            clock.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 24f);
+            row.addView(clock, new android.widget.LinearLayout.LayoutParams(
+                    0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView batt = new TextView(ctx);
+            batt.setTextColor(0xFFFFFFFF);
+            batt.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 22f);
+            row.addView(batt, new android.widget.LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    screenWidth(), BAR_HEIGHT_PX, 2003,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
+            lp.x = 0;
+            lp.y = 0;
+            row.setOnTouchListener(new View.OnTouchListener() {
+                private float downY;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downY = e.getRawY();
+                            XposedBridge.log(TAG + ": overlay down y=" + downY);
+                            if (sOverlayHandler != null) sOverlayHandler.removeCallbacks(sOverlayHide);
+                            return true;
+                        case MotionEvent.ACTION_MOVE: {
+                            float dy = e.getRawY() - downY;
+                            if (dy > 30) {
+                                XposedBridge.log(TAG + ": overlay drag -> panel dy=" + dy);
+                                hideOverlayBar();
+                                expandPanel(ctx);
+                                return true;
+                            }
+                            if (dy < -30) {
+                                hideOverlayBar();
+                                return true;
+                            }
+                            return true;
+                        }
+                        case MotionEvent.ACTION_UP:
+                            if (sOverlayHandler != null) {
+                                sOverlayHandler.removeCallbacks(sOverlayHide);
+                                sOverlayHandler.postDelayed(sOverlayHide, AUTO_HIDE_MS);
+                            }
+                            return true;
+                    }
+                    return false;
+                }
+            });
+            wm.addView(row, lp);
+            row.setVisibility(View.GONE);
+            sOverlayBar = row;
+            sOverlayClock = clock;
+            sOverlayBatt = batt;
+            sOverlayHandler = new Handler(Looper.getMainLooper());
+            sOverlayHide = new Runnable() {
+                @Override
+                public void run() {
+                    hideOverlayBar();
+                }
+            };
+            XposedBridge.log(TAG + ": overlay bar installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": install overlay bar failed: " + t);
+        }
+    }
+
+    private static void updateOverlayBar() {
+        try {
+            TextView c = sOverlayClock;
+            if (c != null) {
+                c.setText(new java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+                        .format(new java.util.Date()));
+            }
+            TextView b = sOverlayBatt;
+            if (b != null) {
+                Context ctx = sOverlayBar.getContext();
+                Object bm = ctx.getSystemService(Context.BATTERY_SERVICE);
+                int pct = (Integer) XposedHelpers.callMethod(bm, "getIntProperty", 4);
+                b.setText("\u26A1 " + pct + "%");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void showOverlayBar() {
+        android.widget.LinearLayout bar = sOverlayBar;
+        Handler h = sOverlayHandler;
+        if (bar == null || h == null) return;
+        try {
+            updateOverlayBar();
+            bar.setVisibility(View.VISIBLE);
+            h.removeCallbacks(sOverlayHide);
+            h.postDelayed(sOverlayHide, AUTO_HIDE_MS);
+            // 简单走秒
+            h.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (sOverlayBar != null && sOverlayBar.getVisibility() == View.VISIBLE) {
+                        updateOverlayBar();
+                        if (sOverlayHandler != null) sOverlayHandler.postDelayed(this, 15000);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void hideOverlayBar() {
+        android.widget.LinearLayout bar = sOverlayBar;
+        if (bar == null) return;
+        try {
+            bar.setVisibility(View.GONE);
+        } catch (Throwable ignored) {
+        }
+    }
+    /* ---------------- 手势导航(底部) ---------------- */
+
+    private static volatile View sNavStrip;
+    private static volatile android.widget.FrameLayout sNavHint;
+    private static volatile WindowManager.LayoutParams sNavHintLp;
+    private static volatile WindowManager sNavWm;
+    private static volatile boolean sNavInstalled;
+    private static volatile int sNavHeightPx = 20;
+    private static volatile int sHintPercent = 60;
+    private static volatile boolean sGestureNavOn = true;
+    private static volatile boolean sNavMode3Key;
+    private static volatile int sNavModeCache = -1;
+    private static volatile long sNavModeAt;
+    private static volatile int sGestureNavCache = -1;
+    private static volatile long sGestureNavAt;
+    private static volatile Object sWms;
+    private static volatile boolean sInsetProbed;
+    private static volatile int sInsetLogCount;
+    private static volatile Object sBarCtrl;
+    private static volatile Context sSystemCtx;
+    private static volatile int sBackFixCache = -1;
+    private static volatile long sBackFixAt;
+    private static volatile int sBarShownCache = -1;
+    private static volatile long sBarShownAt;
+
+    /** SystemUI 侧写状态栏显示状态, 供 system_server 的稳定 insets 使用 */
+    private static void writeBarShown(Context ctx, boolean shown) {
+        if (ctx == null) return;
+        try {
+            Settings.Global.putInt(ctx.getContentResolver(), KEY_BAR_SHOWN, shown ? 1 : 0);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean navMode3Key(Context c) {
+        long now = System.currentTimeMillis();
+        if (sNavModeCache < 0 || now - sNavModeAt > 2000) {
+            try {
+                sNavModeCache = Settings.Global.getInt(c.getContentResolver(), KEY_NAV_MODE, 0);
+            } catch (Throwable t) {
+                sNavModeCache = 0;
+            }
+            sNavModeAt = now;
+        }
+        return sNavModeCache == 1;
+    }
+
+    private static volatile int sLastNavMode = -1;
+
+    private static void applyNavMode() {
+        Context ctx = sSysuiCtx;
+        if (ctx == null) return;
+        int mode = sNavMode3Key ? 1 : 0;
+        if (sLastNavMode != -1 && sLastNavMode != mode) {
+            // 导航模式切换需要重建导航栏窗口, 重启 SystemUI 最省事
+            XposedBridge.log(TAG + ": nav mode changed -> restart systemui");
+            android.os.Process.killProcess(android.os.Process.myPid());
+            return;
+        }
+        sLastNavMode = mode;
+        if (sNavMode3Key) {
+            removeGestureNav();
+            removeBackGesture();
+        } else {
+            if (sBackEnabled) installBackGesture(ctx);
+            if (sGestureNavOn) installGestureNav(ctx);
+        }
+        XposedBridge.log(TAG + ": nav mode 3key=" + sNavMode3Key);
+    }
+
+    private static boolean gestureNavEnabled(Context c) {
+        long now = System.currentTimeMillis();
+        if (sGestureNavCache < 0 || now - sGestureNavAt > 2000) {
+            try {
+                sGestureNavCache = Settings.Global.getInt(
+                        c.getContentResolver(), KEY_GESTURE_NAV, 1);
+            } catch (Throwable t) {
+                sGestureNavCache = 1;
+            }
+            sGestureNavAt = now;
+        }
+        return sGestureNavCache == 1;
+    }
+
+    private static boolean barShown(Context c) {
+        if (c == null) return false;
+        long now = System.currentTimeMillis();
+        if (sBarShownCache < 0 || now - sBarShownAt > 800) {
+            try {
+                sBarShownCache = Settings.Global.getInt(
+                        c.getContentResolver(), KEY_BAR_SHOWN, 0);
+            } catch (Throwable t) {
+                sBarShownCache = 0;
+            }
+            sBarShownAt = now;
+        }
+        return sBarShownCache == 1;
+    }
+
+    private static void goHome(Context ctx) {
+        try {
+            android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_MAIN)
+                    .addCategory(android.content.Intent.CATEGORY_HOME)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            XposedBridge.log(TAG + ": gesture home");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": gesture home failed: " + t);
+        }
+    }
+
+    private static void goRecents(Context ctx) {
+        try {
+            android.content.Intent i = new android.content.Intent()
+                    .setClassName("com.android.systemui",
+                            "com.android.systemui.recents.RecentsActivity")
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            XposedBridge.log(TAG + ": gesture recents");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": gesture recents failed: " + t);
+        }
+    }
+
+    private static void updateGestureNavHint(float dy) {
+        android.widget.FrameLayout hint = sNavHint;
+        WindowManager wm = sNavWm;
+        WindowManager.LayoutParams lp = sNavHintLp;
+        if (hint == null || wm == null || lp == null) return;
+        try {
+            float t = Math.min(1f, dy / 80f);
+            lp.y = (int) (-Math.min(28f, dy * 0.35f));
+            hint.setAlpha(0.35f + 0.65f * t);
+            if (hint.getVisibility() != View.VISIBLE) hint.setVisibility(View.VISIBLE);
+            wm.updateViewLayout(hint, lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void hideGestureNavHint() {
+        android.widget.FrameLayout hint = sNavHint;
+        if (hint == null) return;
+        try {
+            hint.setVisibility(View.GONE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void removeGestureNav() {
+        try {
+            if (sNavStrip != null && sNavWm != null) sNavWm.removeView(sNavStrip);
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (sNavHint != null && sNavWm != null) sNavWm.removeView(sNavHint);
+        } catch (Throwable ignored) {
+        }
+        sNavStrip = null;
+        sNavHint = null;
+        sNavInstalled = false;
+    }
+
+    private static void applyGestureNav(Context ctx) {
+        removeGestureNav();
+        if (sGestureNavOn && ctx != null) installGestureNav(ctx);
+    }
+
+    private static void installGestureNav(final Context ctx) {
+        if (sNavInstalled) return;
+        try {
+            final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            sNavWm = wm;
+
+            // 提示线(平时隐藏, 仅显示)
+            android.widget.FrameLayout hint = new android.widget.FrameLayout(ctx);
+            android.view.View pill = new android.view.View(ctx);
+            android.graphics.drawable.GradientDrawable bg =
+                    new android.graphics.drawable.GradientDrawable();
+            bg.setColor(0xCCFFFFFF);
+            bg.setCornerRadius(3f);
+            pill.setBackground(bg);
+            hint.addView(pill, new android.widget.FrameLayout.LayoutParams(48, 6,
+                    android.view.Gravity.CENTER));
+            WindowManager.LayoutParams hlp = new WindowManager.LayoutParams(
+                    80, 24, 2003,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            hlp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            hlp.y = 0;
+            wm.addView(hint, hlp);
+            hint.setVisibility(View.GONE);
+            sNavHint = hint;
+            sNavHintLp = hlp;
+
+            // 底部触摸条
+            View strip = new View(ctx);
+            strip.setBackgroundColor(0x01000000);
+            WindowManager.LayoutParams slp = new WindowManager.LayoutParams(
+                    screenWidth(), sNavHeightPx, 2003,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            slp.gravity = Gravity.BOTTOM | Gravity.LEFT;
+            slp.x = 0;
+            slp.y = 0;
+            strip.setOnTouchListener(new View.OnTouchListener() {
+                private float downY;
+                private long downAt;
+                private boolean moved;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downY = e.getRawY();
+                            downAt = android.os.SystemClock.uptimeMillis();
+                            moved = false;
+                            return true;
+                        case MotionEvent.ACTION_MOVE: {
+                            float dy = downY - e.getRawY();
+                            if (dy > 6 && !moved) moved = true;
+                            if (moved) updateGestureNavHint(dy);
+                            return true;
+                        }
+                        case MotionEvent.ACTION_UP: {
+                            float dy = downY - e.getRawY();
+                            long dur = android.os.SystemClock.uptimeMillis() - downAt;
+                            hideGestureNavHint();
+                            if (dy >= 60) {
+                                if (dur >= 350) goRecents(ctx);
+                                else goHome(ctx);
+                            }
+                            return true;
+                        }
+                        case MotionEvent.ACTION_CANCEL:
+                            hideGestureNavHint();
+                            return true;
+                    }
+                    return false;
+                }
+            });
+            wm.addView(strip, slp);
+            sNavStrip = strip;
+            sNavInstalled = true;
+            XposedBridge.log(TAG + ": gesture nav installed height=" + sNavHeightPx);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": install gesture nav failed: " + t);
+        }
+    }
+    /* ---------------- 顶部下滑(系统手势)唤起状态栏 ---------------- */
+
+    private static boolean isLauncherTop(Context ctx) {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            java.util.List<android.app.ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(1);
+            if (tasks != null && !tasks.isEmpty() && tasks.get(0).topActivity != null) {
+                return "com.xtc.i3launcher".equals(tasks.get(0).topActivity.getPackageName());
+            }
+        } catch (Throwable ignored) {
+        }
+        return sLauncherForeground;
+    }
+
+    /** SystemUI 侧轮询前台包名, 修正 launcher 前后台标志(launcher 侧写入不可靠) */
+    private static void startForegroundWatcher(final Context ctx) {
+        final Handler h = new Handler(Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    boolean launcherTop = isLauncherTop(ctx);
+                    if (launcherTop != sLauncherForeground) {
+                        sLauncherForeground = launcherTop;
+                        PeekController c = sController;
+                        if (c != null) c.setDesktopHidden(sLauncherNative && launcherTop);
+                        updateBackStripVisibility();
+                        XposedBridge.log(TAG + ": fg top -> launcher=" + launcherTop);
+                    }
+                } catch (Throwable ignored) {
+                }
+                h.postDelayed(this, 2000);
+            }
+        }, 2000);
+    }
+
+    private static void installTopSwipeReceiver(Context ctx) {
+        try {
+            ctx.registerReceiver(new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, android.content.Intent intent) {
+                    PeekController pc = sController;
+                    if (pc == null) return;
+                    if (pc.isShown()) {
+                        // 状态栏已经显示: 这次下拉交给状态栏自己的手势(展开控制中心)
+                        return;
+                    }
+                    // 同一次下滑手势的剩余事件不要触发面板展开
+                    sSuppressBarGestureUntil = android.os.SystemClock.uptimeMillis() + 700;
+                    pc.show(true);
+                }
+            }, new android.content.IntentFilter(ACTION_TOP_SWIPE));
+            XposedBridge.log(TAG + ": top swipe receiver registered");
+            startForegroundWatcher(ctx);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": top swipe receiver failed: " + t);
+        }
+    }
+
+    /* ---------------- 左侧返回手势 ---------------- */
+
+    private static void applyBackGesture() {
+        Context ctx = sSysuiCtx;
+        if (ctx == null) return;
+        removeBackGesture();
+        if (sBackEnabled) installBackGesture(ctx);
+    }
+
+    private static void removeBackGesture() {
+        try {
+            if (sBackStrip != null && sBackWm != null) sBackWm.removeView(sBackStrip);
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (sBackArrow != null && sBackWm != null) sBackWm.removeView(sBackArrow);
+        } catch (Throwable ignored) {
+        }
+        sBackStrip = null;
+        sBackArrow = null;
+        sBackInstalled = false;
+    }
+
+    private static void installBackGesture(final Context ctx) {
+        sSysuiCtx = ctx;
+        try {
+            sBackEnabled = Settings.Global.getInt(ctx.getContentResolver(), KEY_BACK_GESTURE, 1) == 1;
+            int bw = Settings.Global.getInt(ctx.getContentResolver(), KEY_BACK_WIDTH, DEFAULT_BACK_WIDTH);
+            sBackWidthPx = Math.max(BACK_EDGE_MIN, Math.min(BACK_EDGE_MAX, bw));
+        } catch (Throwable ignored) {
+        }
+        if (!sBackEnabled || sBackInstalled) return;
+        try {
+            final WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            sBackWm = wm;
+            final int h = screenHeight();
+
+            // 箭头层: 只显示, 不接收触摸
+            android.widget.FrameLayout arrow = new android.widget.FrameLayout(ctx);
+            arrow.addView(new BackArrowView(ctx), new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            WindowManager.LayoutParams alp = new WindowManager.LayoutParams(
+                    96, 96, 2003,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            alp.gravity = Gravity.LEFT | Gravity.TOP;
+            alp.x = 0;
+            alp.y = h / 2 - 48;
+            wm.addView(arrow, alp);
+            arrow.setVisibility(View.GONE);
+            sBackArrow = arrow;
+            sBackArrowLp = alp;
+
+            // 左边缘触摸条
+            View strip = new View(ctx);
+            strip.setBackgroundColor(0x01000000);
+            WindowManager.LayoutParams slp = new WindowManager.LayoutParams(
+                    sBackWidthPx, h, 2003,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT);
+            slp.gravity = Gravity.LEFT | Gravity.TOP;
+            slp.x = 0;
+            slp.y = 0;
+            strip.setOnTouchListener(new View.OnTouchListener() {
+                private float downX;
+                private boolean dragging;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    switch (e.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downX = e.getRawX();
+                            dragging = false;
+                            return true;
+                        case MotionEvent.ACTION_MOVE: {
+                            float dx = e.getRawX() - downX;
+                            if (dx > 4) dragging = true;
+                            if (dragging) updateBackArrow(dx, e.getRawY());
+                            return true;
+                        }
+                        case MotionEvent.ACTION_UP: {
+                            float dx = e.getRawX() - downX;
+                            boolean fire = dragging && dx >= BACK_TRIGGER_PX;
+                            hideBackArrow();
+                            dragging = false;
+                            if (fire) injectBack(v.getContext());
+                            return true;
+                        }
+                        case MotionEvent.ACTION_CANCEL:
+                            hideBackArrow();
+                            dragging = false;
+                            return true;
+                    }
+                    return false;
+                }
+            });
+            wm.addView(strip, slp);
+            sBackStrip = strip;
+            sBackInstalled = true;
+            updateBackStripVisibility();
+            XposedBridge.log(TAG + ": back gesture installed width=" + sBackWidthPx);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": install back gesture failed: " + t);
+        }
+    }
+
+    /** 桌面(launcher 前台)时不启用返回手势 */
+    private static void updateBackStripVisibility() {
+        View s = sBackStrip;
+        if (s == null) return;
+        try {
+            s.setVisibility(sLauncherForeground ? View.GONE : View.VISIBLE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void updateBackArrow(float dx, float rawY) {
+        WindowManager.LayoutParams lp = sBackArrowLp;
+        android.widget.FrameLayout arrow = sBackArrow;
+        WindowManager wm = sBackWm;
+        if (lp == null || arrow == null || wm == null) return;
+        try {
+            float t = Math.min(1f, dx / BACK_TRIGGER_PX);
+            lp.x = (int) Math.min(56f, dx * 0.6f);
+            lp.y = (int) Math.max(0, Math.min(screenHeight() - 96, rawY - 48));
+            arrow.setAlpha(0.25f + 0.75f * t);
+            arrow.setScaleX(0.6f + 0.4f * t);
+            arrow.setScaleY(0.6f + 0.4f * t);
+            if (arrow.getVisibility() != View.VISIBLE) arrow.setVisibility(View.VISIBLE);
+            wm.updateViewLayout(arrow, lp);
+            arrow.invalidate();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void hideBackArrow() {
+        android.widget.FrameLayout arrow = sBackArrow;
+        if (arrow == null) return;
+        try {
+            arrow.setVisibility(View.GONE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void injectBack(Context ctx) {
+        boolean fix = true;
+        try {
+            fix = Settings.Global.getInt(ctx.getContentResolver(), KEY_BACK_FIX, 1) == 1;
+        } catch (Throwable ignored) {
+        }
+        if (fix) {
+            try {
+                long now = android.os.SystemClock.uptimeMillis();
+                Object im = ctx.getSystemService(Context.INPUT_SERVICE);
+                android.view.KeyEvent down = new android.view.KeyEvent(now, now,
+                        android.view.KeyEvent.ACTION_DOWN,
+                        android.view.KeyEvent.KEYCODE_BACK, 0);
+                android.view.KeyEvent up = new android.view.KeyEvent(now, now,
+                        android.view.KeyEvent.ACTION_UP,
+                        android.view.KeyEvent.KEYCODE_BACK, 0);
+                down.setSource(android.view.InputDevice.SOURCE_KEYBOARD);
+                up.setSource(android.view.InputDevice.SOURCE_KEYBOARD);
+                XposedHelpers.callMethod(im, "injectInputEvent", down, 0);
+                XposedHelpers.callMethod(im, "injectInputEvent", up, 0);
+                XposedBridge.log(TAG + ": back key injected");
+                return;
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": back key inject failed, fallback broadcast: " + t);
+            }
+        }
+        try {
+            String pkg = null;
+            try {
+                android.app.ActivityManager am = (android.app.ActivityManager)
+                        ctx.getSystemService(Context.ACTIVITY_SERVICE);
+                java.util.List<android.app.ActivityManager.RunningTaskInfo> tasks =
+                        am.getRunningTasks(1);
+                if (tasks != null && !tasks.isEmpty()) {
+                    pkg = tasks.get(0).topActivity.getPackageName();
+                }
+            } catch (Throwable ignored) {
+            }
+            android.content.Intent i = new android.content.Intent(ACTION_BACK)
+                    .addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND);
+            if (pkg != null) i.setPackage(pkg);
+            ctx.sendBroadcast(i);
+            XposedBridge.log(TAG + ": back broadcast sent -> " + pkg);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": back broadcast failed: " + t);
+        }
+    }
+
+    /** 所有进程: 记录前台 Activity 并注册 BACK 广播接收器 */
+    private void hookAllAppsBack(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> activity = XposedHelpers.findClass("android.app.Activity", lp.classLoader);
+            Method onResume = activity.getDeclaredMethod("onResume");
+            XposedBridge.hookMethod(onResume, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        final android.app.Activity a = (android.app.Activity) param.thisObject;
+                        sTopActivity = new java.lang.ref.WeakReference<Object>(a);
+                        ensureBackReceiver(a);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void ensureBackReceiver(final android.app.Activity a) {
+        if (sBackReceiverRegistered) return;
+        sBackReceiverRegistered = true;
+        try {
+            a.getApplicationContext().registerReceiver(new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, android.content.Intent intent) {
+                    final Object o = sTopActivity != null ? sTopActivity.get() : null;
+                    if (!(o instanceof android.app.Activity)) return;
+                    final android.app.Activity act = (android.app.Activity) o;
+                    act.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (!act.isFinishing()) act.onBackPressed();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+            }, new android.content.IntentFilter(ACTION_BACK));
+            XposedBridge.log(TAG + ": back receiver registered");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Android 10 风格返回箭头: 半透明圆底 + chevron */
+    static class BackArrowView extends View {
+        BackArrowView(Context c) {
+            super(c);
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            float cx = w / 2f, cy = h / 2f;
+            android.graphics.Paint bg = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            bg.setColor(0x66000000);
+            canvas.drawCircle(cx, cy, Math.min(w, h) * 0.34f, bg);
+            android.graphics.Paint p = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(0xFFFFFFFF);
+            p.setStyle(android.graphics.Paint.Style.STROKE);
+            p.setStrokeWidth(6f);
+            p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            android.graphics.Path path = new android.graphics.Path();
+            path.moveTo(cx + 10, cy - 16);
+            path.lineTo(cx - 10, cy);
+            path.lineTo(cx + 10, cy + 16);
+            canvas.drawPath(path, p);
+        }
+    }
+
+    /** 所有进程: 返回手势开启时, 屏蔽原来的 SwipeDismissLayout 滑动关闭 */
+    /** 应用自绘的状态栏底色改成透明(否则 visible inset 30px 会显示成黑条) */
+    /** 手势导航模式下强制隐藏三键导航栏视图(包括最近任务界面) */
+    private void hookNavigationBarView(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> nbv = XposedHelpers.findClass(
+                    "com.android.systemui.statusbar.phone.NavigationBarView", lp.classLoader);
+            for (final Method m : nbv.getDeclaredMethods()) {
+                if (!"setVisibility".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            View v = (View) param.thisObject;
+                            Context c = v.getContext();
+                            if (c != null && gestureNavEnabled(c) && !navMode3Key(c)) {
+                                param.args[0] = View.GONE;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": NavigationBarView.setVisibility hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook NavigationBarView failed: " + t);
+        }
+    }
+
+    private void hookStatusBarColor(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> w = XposedHelpers.findClass("android.view.Window", lp.classLoader);
+            java.lang.reflect.Method m = w.getDeclaredMethod("setStatusBarColor", int.class);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    param.args[0] = 0x00000000;
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void hookSwipeDismiss(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> sdl = XposedHelpers.findClass(
+                    "com.android.internal.widget.SwipeDismissLayout", lp.classLoader);
+            int n = 0;
+            for (Method m : sdl.getDeclaredMethods()) {
+                if (!"onInterceptTouchEvent".equals(m.getName())
+                        && !"onTouchEvent".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 1
+                        || m.getParameterTypes()[0] != MotionEvent.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            View v = (View) param.thisObject;
+                            if (backGestureOn(v.getContext())) {
+                                param.setResult(Boolean.FALSE);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            if (n > 0) XposedBridge.log(TAG + ": SwipeDismissLayout hooked x" + n);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean backGestureOn(Context c) {
+        if (navMode3Key(c)) return false;
+        long now = System.currentTimeMillis();
+        if (sBackOnCache < 0 || now - sBackOnAt > 3000) {
+            try {
+                sBackOnCache = Settings.Global.getInt(
+                        c.getContentResolver(), KEY_BACK_GESTURE, 1);
+            } catch (Throwable t) {
+                sBackOnCache = 1;
+            }
+            sBackOnAt = now;
+        }
+        return sBackOnCache == 1;
+    }
+
+    /* ---------------- 注入状态栏内容 ---------------- */
+
+    private void injectStatusBarContent(View statusBarWindowView) {
+        if (!(statusBarWindowView instanceof ViewGroup)) return;
+        final ViewGroup vg = (ViewGroup) statusBarWindowView;
+        sStatusBarRoot = vg;
+        try {
+            int panelId = vg.getContext().getResources()
+                    .getIdentifier("notification_panel", "id", "com.android.systemui");
+            if (panelId != 0) sNotificationPanel = vg.findViewById(panelId);
+            sQsDetailItemLayout = vg.getContext().getResources()
+                    .getIdentifier("qs_detail_item", "layout", "com.android.systemui");
+        } catch (Throwable ignored) {
+        }
+        final Context ctx = vg.getContext();
+        if (vg.findViewWithTag(TAG) != null) return;
+
+        final LinearLayout bar = new LinearLayout(ctx);
+        bar.setTag(TAG);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(0xB01A1A1A);
+        bar.setPadding(20, 0, 20, 0);
+
+        final TextView clock = new TextView(ctx);
+        clock.setTextColor(Color.WHITE);
+        clock.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, CLOCK_TEXT_PX);
+        clock.setGravity(Gravity.CENTER_VERTICAL);
+        clock.setIncludeFontPadding(false);
+
+        final TextView battery = new TextView(ctx);
+        battery.setTextColor(Color.WHITE);
+        battery.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, BATT_TEXT_PX);
+        battery.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        battery.setIncludeFontPadding(false);
+
+        bar.addView(clock, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        bar.addView(battery, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final Handler handler = new Handler(Looper.getMainLooper());
+        final Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                clock.setText(DateFormat.format("HH:mm", new Date()));
+                handler.postDelayed(this, 15000);
+            }
+        };
+        tick.run();
+
+        try {
+            BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                    int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                    int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                    if (level >= 0) {
+                        int pct = Math.round(level * 100f / scale);
+                        boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING
+                                || status == BatteryManager.BATTERY_STATUS_FULL;
+                        battery.setText((charging ? "\u26A1" : "") + pct + "%");
+                    }
+                }
+            };
+            Intent sticky = ctx.registerReceiver(batteryReceiver,
+                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (sticky != null) batteryReceiver.onReceive(ctx, sticky);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": battery receiver failed: " + t);
+        }
+
+        vg.addView(bar, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 唤出控制器
+        final PeekController controller = new PeekController(vg, bar, handler);
+        sController = controller;
+        if (sLauncherNative && sLauncherForeground) {
+            controller.setDesktopHidden(true);
+        }
+
+        vg.setOnTouchListener(new View.OnTouchListener() {
+            private float downY;
+            private boolean expandedOnce;
+            private boolean collapsedOnce;
+            private boolean shownAtDown;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (android.os.SystemClock.uptimeMillis() < sSuppressBarGestureUntil) return true;
+                XposedBridge.log(TAG + ": sbtouch action=" + e.getActionMasked() + " y=" + e.getRawY());
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    controller.normalizePanelState();
+                }
+                if (controller.isPanelOpen()) {
+                    if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        downY = e.getRawY();
+                        return e.getRawY() < 120;
+                    }
+                    if (e.getActionMasked() == MotionEvent.ACTION_MOVE
+                            && e.getRawY() - downY < -40) {
+                        collapsePanel(ctx);
+                        return true;
+                    }
+                    if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                        return true;
+                    }
+                    return false;
+                }
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downY = e.getRawY();
+                        expandedOnce = false;
+                        collapsedOnce = false;
+                        shownAtDown = controller.isShown();
+                        controller.onUserTouchStart();
+                        return controller.isPeekEnabled() || controller.isShown();
+                    case MotionEvent.ACTION_MOVE:
+                        float dy = e.getRawY() - downY;
+                        if (!controller.isShown() && dy > 6) {
+                            controller.show(true);
+                            expandedOnce = true;
+                        } else if (shownAtDown && controller.isShown() && dy > 40 && !expandedOnce) {
+                            expandedOnce = true;
+                            expandPanel(ctx);
+                        } else if (dy < -24 && !collapsedOnce) {
+                            collapsedOnce = true;
+                            controller.hide();
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        float upDy = e.getRawY() - downY;
+                        if (!expandedOnce && !collapsedOnce) {
+                            if (Math.abs(upDy) < 16) {
+                                if (controller.isShown()) {
+                                    postExpand(ctx);
+                                } else {
+                                    controller.show(true);
+                                }
+                            } else if (upDy > 40 && controller.isShown()) {
+                                // 手势结束后再展开, 避免被手势尾巴收起
+                                expandedOnce = true;
+                                postExpand(ctx);
+                            }
+                        }
+                        controller.onUserTouchEnd();
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                        controller.onUserTouchEnd();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // 设置变更监听: 界面改开关即时生效
+        final ContentResolver cr = ctx.getContentResolver();
+        registerSettings(cr);
+        ContentObserver observer = new ContentObserver(handler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                controller.applyMode(Settings.Global.getInt(cr, KEY_PEEK, 1) == 1);
+            }
+        };
+        cr.registerContentObserver(Settings.Global.getUriFor(KEY_PEEK), false, observer);
+        controller.applyMode(Settings.Global.getInt(cr, KEY_PEEK, 1) == 1);
+        XposedBridge.log(TAG + ": status bar content injected, peek controller ready");
+    }
+
+    /** 读取设置, 并监听变化 */
+    private static void registerSettings(final ContentResolver cr) {
+        try {
+            readSettings(cr);
+            ContentObserver observer = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    try {
+                        readSettings(cr);
+                        XposedBridge.log(TAG + ": settings reloaded (trigger=" + sTriggerHeight
+                                + " native=" + sLauncherNative + " fg=" + sLauncherForeground + ")");
+                        if (sController != null) {
+                            sController.setDesktopHidden(sLauncherNative && sLauncherForeground);
+                            if (sController.isPanelOpen()) {
+                                applyGapCompression(true);
+                            }
+                        }
+                        applyBackGesture();
+                        updateBackStripVisibility();
+                        applyGestureNav(sSysuiCtx);
+                        applyNavMode();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_GAP_PERCENT), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_ROW_PERCENT), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_TRIGGER_HEIGHT), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_LAUNCHER_NATIVE), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_LAUNCHER_FG), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_BACK_GESTURE), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_BACK_WIDTH), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_GESTURE_NAV), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_NAV_HEIGHT), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_NAV_MODE), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_HINT_WIDTH), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_BACK_FIX), false, observer);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": register settings failed: " + t);
+        }
+    }
+
+    private static void readSettings(ContentResolver cr) {
+        sGapPercent = Settings.Global.getInt(cr, KEY_GAP_PERCENT, DEFAULT_GAP_PERCENT);
+        sRowPercent = Settings.Global.getInt(cr, KEY_ROW_PERCENT, DEFAULT_ROW_PERCENT);
+        int th = Settings.Global.getInt(cr, KEY_TRIGGER_HEIGHT, TRIGGER_HEIGHT_PX);
+        sTriggerHeight = Math.max(TRIGGER_HEIGHT_PX, Math.min(16, th));
+        sLauncherNative = Settings.Global.getInt(cr, KEY_LAUNCHER_NATIVE, 1) == 1;
+        sLauncherForeground = Settings.Global.getInt(cr, KEY_LAUNCHER_FG, 0) == 1;
+        sBackEnabled = Settings.Global.getInt(cr, KEY_BACK_GESTURE, 1) == 1;
+        sGestureNavOn = Settings.Global.getInt(cr, KEY_GESTURE_NAV, 1) == 1;
+        sNavMode3Key = Settings.Global.getInt(cr, KEY_NAV_MODE, 0) == 1;
+        sBackFixCache = -1;
+        sNavModeCache = -1;
+        int nh = Settings.Global.getInt(cr, KEY_NAV_HEIGHT, 20);
+        sNavHeightPx = Math.max(12, Math.min(24, nh));
+        int hp = Settings.Global.getInt(cr, KEY_HINT_WIDTH, 60);
+        sHintPercent = Math.max(40, Math.min(80, hp));
+        int bw = Settings.Global.getInt(cr, KEY_BACK_WIDTH, DEFAULT_BACK_WIDTH);
+        sBackWidthPx = Math.max(BACK_EDGE_MIN, Math.min(BACK_EDGE_MAX, bw));
+    }
+
+    /**
+     * 面板展开时压缩"组件上下间距"(只动 top/bottom margin 与 padding, 不动宽高/字号),
+     * 让原始尺寸的内容也能完整显示; 收起时还原。
+     */
+    static void applyGapCompression(boolean open) {
+        final View panel = sNotificationPanel != null ? sNotificationPanel : sStatusBarRoot;
+        if (panel == null) return;
+        final int percent = open ? sGapPercent : 100;
+        try {
+            compressTree(panel, Math.max(0, Math.min(100, percent)) / 100f);
+            applyRowHeight(panel, open ? sRowPercent : 100);
+            panel.requestLayout();
+            XposedBridge.log(TAG + ": gap percent -> " + percent);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": gap compression failed: " + t);
+        }
+    }
+
+    /** 压缩快捷开关"两排之间"的行高: 缩小分页容器高度, 两排图标就会靠得更近 */
+    private static void applyRowHeight(View panel, int percent) {
+        try {
+            int pageId = panel.getContext().getResources()
+                    .getIdentifier("tile_page", "id", "com.android.systemui");
+            View page = pageId != 0 ? panel.findViewById(pageId) : null;
+            if (page == null) return;
+            View pager = (page.getParent() instanceof View) ? (View) page.getParent() : null;
+            if (pager == null) return;
+            ViewGroup.LayoutParams lp = pager.getLayoutParams();
+            if (lp == null) return;
+            if (sPagerOrigHeight <= 0) sPagerOrigHeight = pager.getHeight();
+            if (sPagerOrigHeight <= 0) return;
+            int pct = Math.max(50, Math.min(100, percent));
+            int target = Math.round(sPagerOrigHeight * pct / 100f);
+            if (lp.height != target) {
+                lp.height = target;
+                pager.setLayoutParams(lp);
+            }
+            XposedBridge.log(TAG + ": row height " + target + "px (" + pct + "%)");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void compressTree(View view, float factor) {
+        if (view == null) return;
+        try {
+            int[] origin = sSpacingOrigins.get(view);
+            if (origin == null) {
+                origin = new int[]{view.getPaddingTop(), view.getPaddingBottom()};
+                sSpacingOrigins.put(view, origin);
+            }
+            view.setPadding(view.getPaddingLeft(), Math.round(origin[0] * factor),
+                    view.getPaddingRight(), Math.round(origin[1] * factor));
+        } catch (Throwable ignored) {
+        }
+        if (!(view instanceof ViewGroup)) return;
+        ViewGroup vg = (ViewGroup) view;
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            View child = vg.getChildAt(i);
+            if (child == null) continue;
+            try {
+                ViewGroup.LayoutParams lp = child.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+                    int[] o = sSpacingOrigins.get(child);
+                    if (o == null) {
+                        o = new int[]{mlp.topMargin, mlp.bottomMargin};
+                        sSpacingOrigins.put(child, o);
+                    }
+                    mlp.topMargin = Math.round(o[0] * factor);
+                    mlp.bottomMargin = Math.round(o[1] * factor);
+                    child.setLayoutParams(mlp);
+                }
+            } catch (Throwable ignored) {
+            }
+            compressTree(child, factor);
+        }
+    }
+
+    private static void collapsePanel(Context ctx) {
+        try {
+            Object sm = ctx.getSystemService("statusbar");
+            XposedHelpers.callMethod(sm, "collapsePanels");
+            XposedBridge.log(TAG + ": collapse panels");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": collapse panels failed: " + t);
+        }
+    }
+
+    private static void postExpand(final Context ctx) {
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                expandPanel(ctx);
+            }
+        }, 150);
+    }
+
+    private static void expandPanel(Context ctx) {
+        try {
+            Object sm = ctx.getSystemService("statusbar");
+            try {
+                XposedHelpers.callMethod(sm, "expandNotificationsPanel");
+            } catch (Throwable t1) {
+                XposedHelpers.callMethod(sm, "expandPanels");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": expand panel failed: " + t);
+        }
+    }
+
+    /* ---------------- 唤出控制器 ---------------- */
+
+    static class PeekController {
+        private final ViewGroup root;
+        private final View bar;
+        private final Handler handler;
+        private final WindowManager wm;
+
+        private boolean peekEnabled = true;
+        private boolean shown = false;
+        private boolean panelOpen = false;
+        private boolean touching = false;
+        private boolean desktopHidden = false;
+
+        private final Runnable autoHide = new Runnable() {
+            @Override
+            public void run() {
+                hide();
+            }
+        };
+
+        PeekController(ViewGroup root, View bar, Handler handler) {
+            this.root = root;
+            this.bar = bar;
+            this.handler = handler;
+            this.wm = (WindowManager) root.getContext().getSystemService(Context.WINDOW_SERVICE);
+        }
+
+        boolean isPeekEnabled() {
+            return peekEnabled;
+        }
+
+        boolean isShown() {
+            return shown;
+        }
+        boolean isDesktopHidden() {
+            return desktopHidden;
+        }
+
+
+        boolean isPanelOpen() {
+            return panelOpen;
+        }
+
+        int desiredHeight() {
+            if (peekEnabled && !shown) {
+                // 顶部不再常驻任何触摸条, 完全交给系统手势唤起
+                return 0;
+            }
+            return BAR_HEIGHT_PX;
+        }
+
+        private void refreshHandle() {
+            View h = sHandleView;
+            if (h == null) return;
+            // 只在桌面隐藏手柄; 面板打开时手柄会被全屏状态栏窗口盖住, 不用隐藏
+            h.setVisibility(desktopHidden ? View.GONE : View.VISIBLE);
+        }
+
+        /** 桌面场景: 完全隐藏注入栏(窗口高度 0, 不抢 XTC 下拉手势) */
+        void setDesktopHidden(boolean hidden) {
+            if (desktopHidden == hidden) return;
+            desktopHidden = hidden;
+            handler.removeCallbacks(autoHide);
+            if (hidden) {
+                bar.setVisibility(View.GONE);
+                shown = false;
+                resize(0);
+            } else {
+                applyMode(peekEnabled);
+            }
+            refreshHandle();
+            XposedBridge.log(TAG + ": desktopHidden=" + hidden);
+        }
+
+        void applyMode(boolean peek) {
+            peekEnabled = peek;
+            if (peek) {
+                hide();
+            } else {
+                handler.removeCallbacks(autoHide);
+                resize(BAR_HEIGHT_PX);
+                bar.setVisibility(View.VISIBLE);
+                shown = true;
+            }
+        }
+
+        /** panelOpen 可能因回调丢失而残留, 用窗口实际高度纠正 */
+        void normalizePanelState() {
+            if (!panelOpen) return;
+            try {
+                if (root.getHeight() <= BAR_HEIGHT_PX) {
+                    panelOpen = false;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        void show(boolean auto) {
+            XposedBridge.log(TAG + ": show auto=" + auto + " touching=" + touching + " desktop=" + desktopHidden);
+            normalizePanelState();
+            if (panelOpen || desktopHidden) return;
+            resize(BAR_HEIGHT_PX);
+            bar.setVisibility(View.VISIBLE);
+            shown = true;
+            writeBarShown(root.getContext(), true);
+            handler.removeCallbacks(autoHide);
+            if (peekEnabled && (auto || !touching)) {
+                handler.postDelayed(autoHide, AUTO_HIDE_MS);
+            }
+        }
+
+        void hide() {
+            XposedBridge.log(TAG + ": hide panelOpen=" + panelOpen + " shown=" + shown + " h=" + root.getHeight());
+            normalizePanelState();
+            if (!peekEnabled) return;
+            if (panelOpen) return;
+            bar.setVisibility(View.GONE);
+            shown = false;
+            writeBarShown(root.getContext(), false);
+            resize(0);
+            handler.removeCallbacks(autoHide);
+            refreshHandle();
+        }
+
+        void onUserTouchStart() {
+            touching = true;
+            handler.removeCallbacks(autoHide);
+        }
+
+        void onUserTouchEnd() {
+            touching = false;
+            normalizePanelState();
+            if (peekEnabled && shown && !panelOpen) {
+                handler.removeCallbacks(autoHide);
+                handler.postDelayed(autoHide, AUTO_HIDE_MS);
+            }
+        }
+
+        void onPanelOpen() {
+            panelOpen = true;
+            touching = false;
+            // 面板自带时钟/电量头部, 隐藏注入的栏避免双状态栏重叠
+            bar.setVisibility(View.GONE);
+            hideOverlayBar();
+            writeBarShown(root.getContext(), false);
+            handler.removeCallbacks(autoHide);
+            refreshHandle();
+            // 压缩组件上下间距, 让原始尺寸的内容也能完整显示
+            applyGapCompression(true);
+        }
+
+        void onPanelClosed() {
+            panelOpen = false;
+            touching = false;
+            applyGapCompression(false);
+            if (peekEnabled) {
+                if (shown) {
+                    bar.setVisibility(View.VISIBLE);
+                    resize(BAR_HEIGHT_PX);
+                    handler.removeCallbacks(autoHide);
+                    handler.postDelayed(autoHide, AUTO_HIDE_MS);
+                } else {
+                    bar.setVisibility(View.GONE);
+                    resize(desiredHeight());
+                }
+            } else {
+                bar.setVisibility(View.VISIBLE);
+                resize(BAR_HEIGHT_PX);
+            }
+            refreshHandle();
+        }
+
+        private void resize(final int px) {
+            root.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        WindowManager.LayoutParams lp =
+                                (WindowManager.LayoutParams) root.getLayoutParams();
+                        if (lp != null && lp.height != px) {
+                            lp.height = px;
+                            wm.updateViewLayout(root, lp);
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + ": resize failed: " + t);
+                    }
+                }
+            });
+        }
+    }
+}

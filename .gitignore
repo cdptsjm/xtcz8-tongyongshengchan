@@ -1,0 +1,11 @@
+# build output
+build/
+*.idsig
+*.zip
+
+# generated apk (root)
+/statusbarfix.apk
+
+# keys
+*.jks
+*.keystore

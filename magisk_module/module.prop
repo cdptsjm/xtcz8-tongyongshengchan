@@ -1,0 +1,6 @@
+﻿id=z8sbf
+name=Z8 StatusBarFix (Magisk)
+version=v1.0
+versionCode=1
+author=kimi
+description=状态栏/手势/导航/存储等 Z8 手表修复合集: StatusBarFix(EdXposed) + 内部存储 Provider + Chrome 命令行 + 停用 xtcpartitionverify
