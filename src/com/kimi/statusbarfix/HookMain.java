@@ -110,6 +110,13 @@ public class HookMain implements IXposedHookLoadPackage {
     private static volatile boolean sBlockObserverReady;
     private static volatile Context sLauncherCtx;
     private static volatile Object sContactsAdapter;
+    private static volatile Object sPageAdapter;
+    private static volatile java.lang.reflect.Field sPageListField;
+    private static volatile java.lang.reflect.Field sBiiField;
+
+    private static final java.util.Set<String> sSystemNumbers =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+    private static volatile boolean sEditMode;
     private static volatile ClassLoader sLauncherCl;
     /** 记录每个 View 的原始上下间距, 便于反复调整/还原 */
     private static final WeakHashMap<View, int[]> sSpacingOrigins =
@@ -173,7 +180,8 @@ public class HookMain implements IXposedHookLoadPackage {
     /** 设置键: 显示导航提示线 1=显示 0=隐藏 */
     public static final String KEY_HINT_SHOW = "z8sbf_hint_show";
     /** 设置键: 移除桌面小组件/消息页 1=移除 */
-    public static final String KEY_REMOVE_LAUNCHER_PAGES = "z8sbf_remove_launcher_pages";
+    /** 设置键: 隐藏联系人/表盘/应用以外的桌面页面 */
+    public static final String KEY_HIDE_OTHER_PAGES = "z8sbf_hide_other_pages";
     /** 设置键: 全局伪装已登录 */
     public static final String KEY_FAKE_LOGIN = "z8sbf_fake_login";
     /** 设置键: 联系人页使用系统通讯录 */
@@ -203,6 +211,8 @@ public class HookMain implements IXposedHookLoadPackage {
             hookLauncher(lp);
         } else if ("com.android.settings".equals(lp.packageName)) {
             hookSettings(lp);
+        } else if ("com.google.android.deskclock".equals(lp.packageName)) {
+            hookDeskClock(lp);
         } else if ("com.android.chrome".equals(lp.packageName)) {
             hookChrome(lp);
         }
@@ -227,6 +237,109 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /** 页面是否保留 */
+    private static boolean keepPage(Object frag, Context c) {
+        try {
+            String cn = frag.getClass().getSimpleName();
+            if ("OSContactFragment".equals(cn) || "ContactFragment".equals(cn)
+                    || "ClockFragment".equals(cn) || "AppFragment".equals(cn)) return true;
+            return c == null || Settings.Global.getInt(c.getContentResolver(),
+                    KEY_HIDE_OTHER_PAGES, 0) != 1;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static java.util.List<Object> filteredPages(java.util.List list, Context c) {
+        java.util.List<Object> out = new java.util.ArrayList<Object>();
+        if (list == null) return out;
+        for (Object o : list) {
+            if (keepPage(o, c)) out.add(o);
+        }
+        return out;
+    }
+    /** 联系人行删除按钮 */
+    private static void addDeleteButton(final Context ctx, final View item,
+                                        final Object adapter, final int pos) {
+        try {
+            if (!(item instanceof android.view.ViewGroup)) return;
+            final android.view.ViewGroup vg = (android.view.ViewGroup) item;
+            if (vg.getTag(0x5A380003) != null) return;
+            Object bean = XposedHelpers.callMethod(adapter, "m2991a", pos);
+            if (bean == null) return;
+            Object dbc = XposedHelpers.callMethod(bean, "m2368a");
+            final String name = (String) XposedHelpers.callMethod(dbc, "getSalutation");
+            final String number = (String) XposedHelpers.callMethod(dbc, "getMobileNumber");
+            if (number == null || number.length() == 0) return;
+            String norm = number.replace(" ", "").replace("-", "");
+            if (sInsetLogCount < 60) {
+                sInsetLogCount++;
+                XposedBridge.log(TAG + ": row num=" + number + " inSet="
+                        + sSystemNumbers.contains(norm) + " set=" + sSystemNumbers);
+            }
+            if (!sSystemNumbers.contains(norm)) return;
+            TextView del = new TextView(ctx);
+            del.setText("−");
+            del.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+            del.setTextColor(0xFFFFFFFF);
+            del.setGravity(android.view.Gravity.CENTER);
+            del.setBackgroundColor(0xCCE53935);
+            int s = (int) (ctx.getResources().getDisplayMetrics().density * 22);
+            android.view.ViewGroup.LayoutParams lp = new android.view.ViewGroup.LayoutParams(s, s);
+            del.setLayoutParams(lp);
+            del.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    new android.app.AlertDialog.Builder(ctx)
+                            .setMessage("删除联系人 " + (name != null ? name : number) + " ?")
+                            .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(android.content.DialogInterface d, int w) {
+                                    deleteSystemContact(ctx, number);
+                                    try {
+                                        java.util.List<Object> sys = buildSystemContacts(ctx);
+                                        XposedHelpers.callMethod(adapter, "a", sys, false);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
+                }
+            });
+            vg.addView(del);
+            vg.setTag(0x5A380003, del);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": add delete button failed: " + t);
+        }
+    }
+    /** 删除系统通讯录联系人(按号码) */
+    private static void deleteSystemContact(Context ctx, String number) {
+        if (number == null || number.length() == 0) return;
+        android.database.Cursor cur = null;
+        try {
+            cur = ctx.getContentResolver().query(
+                    android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    new String[]{android.provider.ContactsContract.CommonDataKinds.Phone.RAW_CONTACT_ID},
+                    android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER + "=?",
+                    new String[]{number}, null);
+            java.util.ArrayList<Long> ids = new java.util.ArrayList<Long>();
+            if (cur != null) {
+                while (cur.moveToNext()) ids.add(cur.getLong(0));
+            }
+            for (Long id : ids) {
+                ctx.getContentResolver().delete(
+                        android.provider.ContactsContract.RawContacts.CONTENT_URI,
+                        android.provider.ContactsContract.RawContacts._ID + "=?",
+                        new String[]{String.valueOf(id)});
+            }
+            XposedBridge.log(TAG + ": system contact deleted " + number + " rows=" + ids.size());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": delete system contact failed: " + t);
+        } finally {
+            if (cur != null) cur.close();
+        }
+    }
     /** 写入系统通讯录 */
     private static void insertSystemContact(Context ctx, String name, String number) {
         try {
@@ -260,6 +373,15 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": insert system contact failed: " + t);
         }
+    }
+    private static Class<?> findAny(ClassLoader cl, String... names) {
+        for (String nm : names) {
+            try {
+                return XposedHelpers.findClass(nm, cl);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
     }
     /** 读取系统通讯录, 构造 DbContact 列表 */
     private static java.util.List<Object> buildSystemContacts(Context ctx) {
@@ -786,6 +908,56 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hook interceptKey failed: " + t);
         }
+        // 屏蔽桌面 :push 进程的 ANR 弹窗(startForegroundService 未及时 startForeground)
+        try {
+            Class<?> ae = XposedHelpers.findClass("com.android.server.am.AppErrors", lp.classLoader);
+            int n = 0;
+            for (final Method m : ae.getDeclaredMethods()) {
+                if (!m.getName().toLowerCase().contains("anr")) continue;
+                if (m.getParameterTypes().length != 1) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object a = param.args[0];
+                            Object data = a;
+                            if (a instanceof android.os.Message) {
+                                data = ((android.os.Message) a).obj;
+                            }
+                            String pn = null;
+                            if (data != null) {
+                                try {
+                                    pn = (String) XposedHelpers.getObjectField(data, "processName");
+                                } catch (Throwable ignored) {
+                                }
+                                if (pn == null) {
+                                    for (String fn : new String[]{"app", "proc", "processRecord"}) {
+                                        try {
+                                            Object pr = XposedHelpers.getObjectField(data, fn);
+                                            if (pr != null) {
+                                                pn = (String) XposedHelpers.getObjectField(pr, "processName");
+                                                if (pn != null) break;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                }
+                            }
+                            XposedBridge.log(TAG + ": anr dialog " + m.getName() + " pn=" + pn);
+                            if (pn != null && pn.contains("i3launcher:push")) {
+                                param.setResult(null);
+                                XposedBridge.log(TAG + ": suppress ANR dialog " + pn);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": anr dialog hooks=" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": anr hook failed: " + t);
+        }
         // v3.0: 移除了 PhoneWindowManager.adjustSystemUiVisibilityLw 的"剥掉
         // FULLSCREEN/IMMERSIVE"hook —— 它会把所有应用强制变成非全屏。
         // 现在全屏应用可以正常隐藏状态栏, 状态栏的常驻由下面的 hideLw 拦截保证。
@@ -829,6 +1001,28 @@ public class HookMain implements IXposedHookLoadPackage {
 
     /* ---------------- 启动器侧: 屏蔽 XTC 下拉 ---------------- */
 
+    /** 时钟: 屏蔽 ShortcutManager 为空导致的崩溃(该 ROM 无 shortcut 服务) */
+    private void hookDeskClock(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> c = XposedHelpers.findClass("auc", lp.classLoader);
+            int n = 0;
+            for (Method m : c.getDeclaredMethods()) {
+                if (!"a".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                if (m.getReturnType() != Void.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(null);
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": deskclock shortcut update skipped x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": deskclock hook failed: " + t);
+        }
+    }
     private void hookLauncher(XC_LoadPackage.LoadPackageParam lp) {
         sLauncherCl = lp.classLoader;
         // XTC 的锁屏/充电窗口(type 2002, 320x360, gravity TOP|LEFT)没有
@@ -887,8 +1081,6 @@ public class HookMain implements IXposedHookLoadPackage {
                             if (!(a0 instanceof java.util.List)) return;
                             Context c = sLauncherCtx;
                             if (c == null) return;
-                            if (Settings.Global.getInt(c.getContentResolver(),
-                                    KEY_REMOVE_LAUNCHER_PAGES, 0) != 1) return;
                             java.util.List list = (java.util.List) a0;
                             StringBuilder sbp = new StringBuilder();
                             for (Object p : list) {
@@ -903,6 +1095,9 @@ public class HookMain implements IXposedHookLoadPackage {
                                         || "ContactFragment".equals(cn)
                                         || "ClockFragment".equals(cn)
                                         || "AppFragment".equals(cn);
+                                if (!keep && Settings.Global.getInt(c.getContentResolver(), KEY_HIDE_OTHER_PAGES, 0) != 1) {
+                                    keep = true;
+                                }
                                 if (!keep) {
                                     it.remove();
                                     XposedBridge.log(TAG + ": launcher page removed " + cn);
@@ -919,6 +1114,175 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": launcher page filter hook failed: " + t);
         }
 
+        
+        // 捕获页面 ViewPager 的适配器
+        try {
+            Class<?> vp = XposedHelpers.findClass("android.support.v4.view.ViewPager", lp.classLoader);
+            int nh = 0;
+            for (Method m : vp.getDeclaredMethods()) {
+                if (!"setAdapter".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 1) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object a = param.args[0];
+                            if (a == null) return;
+                            if (!a.getClass().getName().contains("DynamicFragmentAdapter")) return;
+                            sPageAdapter = a;
+                            for (java.lang.reflect.Field fld : a.getClass().getDeclaredFields()) {
+                                if (java.util.List.class.isAssignableFrom(fld.getType())) {
+                                    fld.setAccessible(true);
+                                    sPageListField = fld;
+                                    break;
+                                }
+                            }
+                            XposedBridge.log(TAG + ": page adapter captured");
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                nh++;
+            }
+            XposedBridge.log(TAG + ": ViewPager.setAdapter hooked=" + nh);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": capture page adapter failed: " + t);
+        }
+        
+        // 轻量页面重应用: 仅在页数与过滤结果不一致时刷新
+        try {
+            final Class<?> ha = XposedHelpers.findClass(
+                    "com.xtc.i3launcher.module.home.view.activity.HomeActivity", lp.classLoader);
+            XposedHelpers.findAndHookMethod(ha, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        final Context c = sLauncherCtx;
+                        if (c == null) return;
+                        if (Settings.Global.getInt(c.getContentResolver(),
+                                KEY_HIDE_OTHER_PAGES, 0) != 1) return;
+                        new android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            Object ad = sPageAdapter;
+                                            if (ad == null) return;
+                                            java.util.List src =
+                                                    (java.util.List) XposedHelpers.callMethod(ad, "a");
+                                            java.util.List<Object> f2 = filteredPages(src, c);
+                                            if (src == null || src.size() != f2.size()) {
+                                                XposedHelpers.callMethod(ad, "a", f2);
+                                                XposedBridge.log(TAG + ": pages re-applied " + f2.size());
+                                            }
+                                        } catch (Throwable t) {
+                                            XposedBridge.log(TAG + ": page re-apply failed: " + t);
+                                        }
+                                    }
+                                }, 1500);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": HomeActivity.onResume hooked (light)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": home resume hook failed: " + t);
+        }
+        // 全局伪装已登录/已绑定
+        try {
+            Class<?> ga = findAny(lp.classLoader,
+                    "com.xtc.initservice.net.watch.bean.GeniusAccount",
+                    "com.xtc.i3launcher.net.watch.bean.GeniusAccount");
+            if (ga != null) {
+                XposedHelpers.findAndHookMethod(ga, "getIsLogin", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Context c = sLauncherCtx;
+                            if (c != null && Settings.Global.getInt(c.getContentResolver(),
+                                    KEY_FAKE_LOGIN, 0) == 1) {
+                                param.setResult(1);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": GeniusAccount.getIsLogin hooked");
+            } else {
+                XposedBridge.log(TAG + ": GeniusAccount not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fake login hook failed: " + t);
+        }
+        try {
+            Class<?> biiC = findAny(lp.classLoader,
+                    "com.xtc.i3launcher.bii", "com.xtc.hppc.bii");
+            if (biiC != null) {
+                for (java.lang.reflect.Field fld : biiC.getDeclaredFields()) {
+                    if (!java.lang.reflect.Modifier.isStatic(fld.getModifiers())) continue;
+                    if (fld.getType() != boolean.class) continue;
+                    fld.setAccessible(true);
+                    sBiiField = fld;
+                    break;
+                }
+                if (sBiiField != null) {
+                    Context c0 = sLauncherCtx;
+                    if (c0 != null && Settings.Global.getInt(c0.getContentResolver(),
+                            KEY_FAKE_LOGIN, 0) == 1) {
+                        sBiiField.setBoolean(null, true);
+                    }
+                    XposedBridge.log(TAG + ": bii bind field hooked " + sBiiField.getName());
+                }
+                int hb = 0;
+                for (final Method bm : biiC.getDeclaredMethods()) {
+                    if (!java.lang.reflect.Modifier.isStatic(bm.getModifiers())) continue;
+                    if (bm.getParameterTypes().length != 0) continue;
+                    if (bm.getReturnType() != boolean.class) continue;
+                    XposedBridge.hookMethod(bm, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Context c = sLauncherCtx;
+                                if (c != null && Settings.Global.getInt(c.getContentResolver(),
+                                        KEY_FAKE_LOGIN, 0) == 1) {
+                                    param.setResult(Boolean.TRUE);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    hb++;
+                }
+                XposedBridge.log(TAG + ": bii static boolean methods hooked=" + hb);
+            } else {
+                XposedBridge.log(TAG + ": bii not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": bind hook failed: " + t);
+        }
+        try {
+            Class<?> bs = findAny(lp.classLoader,
+                    "com.xtc.initservice.serve.impl.BindStateServiceImpl",
+                    "com.xtc.i3launcher.service.impl.BindStateServiceImpl");
+            if (bs != null) {
+                XposedHelpers.findAndHookMethod(bs, "isBind", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Context c = sLauncherCtx;
+                            if (c != null && Settings.Global.getInt(c.getContentResolver(),
+                                    KEY_FAKE_LOGIN, 0) == 1) {
+                                param.setResult(Boolean.TRUE);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": BindStateServiceImpl.isBind hooked");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": bind state hook failed: " + t);
+        }
         // 联系人页改用系统通讯录
         try {
             Class<?> cii = XposedHelpers.findClass("com.xtc.i3launcher.cii", lp.classLoader);
@@ -1009,41 +1373,7 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": capture contacts adapter failed: " + t);
         }
-        // 联系人页显示时, 用系统通讯录刷新适配器
-        try {
-            XposedHelpers.findAndHookMethod("android.support.v4.app.Fragment", lp.classLoader,
-                    "onResume", new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                if (!param.thisObject.getClass().getName()
-                                        .contains("OSContactFragment")) return;
-                                final Context c = sLauncherCtx;
-                                final Object adapter = sContactsAdapter;
-                                if (c == null || adapter == null) return;
-                                if (Settings.Global.getInt(c.getContentResolver(),
-                                        KEY_SYSTEM_CONTACTS, 1) != 1) return;
-                                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
-                                        new Runnable() {
-                                            @Override
-                                            public void run() {
-                                                try {
-                                                    java.util.List<Object> sys = buildSystemContacts(c);
-                                                    XposedHelpers.callMethod(adapter, "a", sys, false);
-                                                    XposedBridge.log(TAG + ": contacts refreshed " + sys.size());
-                                                } catch (Throwable t) {
-                                                    XposedBridge.log(TAG + ": contacts refresh failed: " + t);
-                                                }
-                                            }
-                                        }, 500);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-            XposedBridge.log(TAG + ": Fragment.onResume hooked");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": contacts fragment hook failed: " + t);
-        }
+        
         // 联系人 presenter: 用系统通讯录替换输入列表
         try {
             Class<?> chc = null;
@@ -1122,62 +1452,106 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": bind property hook failed: " + t);
         }
-        // 全局伪装已登录
+        // 联系人在编辑模式下长按删除
         try {
-            Class<?> ga = XposedHelpers.findClass(
-                    "com.xtc.initservice.net.watch.bean.GeniusAccount", lp.classLoader);
-            XposedHelpers.findAndHookMethod(ga, "getIsLogin", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Context c = sLauncherCtx;
-                        if (c != null && Settings.Global.getInt(c.getContentResolver(),
-                                KEY_FAKE_LOGIN, 0) == 1) {
-                            param.setResult(1);
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            XposedBridge.log(TAG + ": GeniusAccount.getIsLogin hooked");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": fake login hook failed: " + t);
-        }
-        try {
-            Class<?> bii = XposedHelpers.findClass("com.xtc.hppc.bii", lp.classLoader);
-            XposedHelpers.findAndHookMethod(bii, "m2348a", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Context c = sLauncherCtx;
-                        if (c != null && Settings.Global.getInt(c.getContentResolver(),
-                                KEY_FAKE_LOGIN, 0) == 1) {
-                            param.setResult(Boolean.TRUE);
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            XposedBridge.log(TAG + ": bii.m2348a hooked");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": bind hook failed: " + t);
-        }
-        // 缓存 launcher 进程 Context
-        try {
-            XposedHelpers.findAndHookMethod(android.app.Application.class, "onCreate",
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                sLauncherCtx = (Context) param.thisObject;
-                            } catch (Throwable ignored) {
+            Class<?> cii2 = XposedHelpers.findClass("com.xtc.i3launcher.cii", lp.classLoader);
+            for (final Method m : cii2.getDeclaredMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length != 2 || p[1] != int.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(final MethodHookParam param) {
+                        try {
+                            final Context c = sLauncherCtx;
+                            if (c == null) return;
+                            if (sInsetLogCount < 80) {
+                                sInsetLogCount++;
+                                Object h = param.args[0];
+                                View iv = (View) XposedHelpers.getObjectField(h, "itemView");
+                                XposedBridge.log(TAG + ": bind " + h.getClass().getSimpleName()
+                                        + " pos=" + param.args[1]
+                                        + " viewGroup=" + (iv instanceof android.view.ViewGroup));
                             }
+                            View item = (View) XposedHelpers.getObjectField(param.args[0], "itemView");
+                            if (item == null) return;
+                            final Object adapter = param.thisObject;
+                            final int pos = (Integer) param.args[1];
+                            addDeleteButton(c, item, adapter, pos);
+                            item.setOnLongClickListener(new View.OnLongClickListener() {
+                                @Override
+                                public boolean onLongClick(View v) {
+                                    try {
+                                        Object bean = XposedHelpers.callMethod(adapter, "m2991a", pos);
+                                        if (bean == null) return false;
+                                        Object dbc = XposedHelpers.callMethod(bean, "m2368a");
+                                        final String name = (String) XposedHelpers.callMethod(dbc, "getSalutation");
+                                        final String number = (String) XposedHelpers.callMethod(dbc, "getMobileNumber");
+                                        if (number == null || number.length() == 0) return false;
+                                        new android.app.AlertDialog.Builder(c)
+                                                .setMessage("删除联系人 " + (name != null ? name : number) + " ?")
+                                                .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                                                    @Override
+                                                    public void onClick(android.content.DialogInterface d, int w) {
+                                                        deleteSystemContact(c, number);
+                                                        try {
+                                                            java.util.List<Object> sys = buildSystemContacts(c);
+                                                            XposedHelpers.callMethod(adapter, "a", sys, false);
+                                                        } catch (Throwable ignored) {
+                                                        }
+                                                    }
+                                                })
+                                                .setNegativeButton("取消", null)
+                                                .show();
+                                        return true;
+                                    } catch (Throwable t) {
+                                        XposedBridge.log(TAG + ": delete contact dialog failed: " + t);
+                                        return false;
+                                    }
+                                }
+                            });
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": contact row long-click hooked");
+                break;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": contact row hook failed: " + t);
+        }
+
+        // 编辑模式状态
+        try {
+            Class<?> frag2 = null;
+            for (String nm : new String[]{
+                    "com.xtc.i3launcher.other.newContact.view.OSContactFragment",
+                    "com.xtc.hppc.other.newContact.view.OSContactFragment"}) {
+                try {
+                    frag2 = XposedHelpers.findClass(nm, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (frag2 != null) {
+                for (Method m : frag2.getDeclaredMethods()) {
+                    if (!m.getName().toLowerCase().contains("editmode")) continue;
+                    if (m.getParameterTypes().length != 1) continue;
+                    if (m.getParameterTypes()[0] != boolean.class) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            sEditMode = (Boolean) param.args[0];
+                            XposedBridge.log(TAG + ": edit mode = " + sEditMode);
                         }
                     });
-        } catch (Throwable ignored) {
+                    XposedBridge.log(TAG + ": edit mode hooked " + m.getName());
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": edit mode hook failed: " + t);
         }
-
-
+        
         // 真正决定"能不能下拉"的是 FrameViewGroup.setForbidPullDown:
         //   onTouchEvent 里 (f2 >= j && !forbidPullDown) 才允许下拉。
         // 真实类名是 com.xtc.i3launcher.module.home.page.widget.FrameViewGroup
@@ -1526,37 +1900,7 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": hook CommandQueue failed: " + t);
         }
 
-        // 手势模式下: 阻止 SystemUI 创建三键导航栏窗口(ty=2019)
-        try {
-            Class<?> wmi = XposedHelpers.findClass(
-                    "android.view.WindowManagerImpl", lp.classLoader);
-            for (final Method m : wmi.getDeclaredMethods()) {
-                if (!"addView".equals(m.getName())) continue;
-                Class<?>[] p = m.getParameterTypes();
-                if (p.length != 2 || p[0] != View.class
-                        || !ViewGroup.LayoutParams.class.isAssignableFrom(p[1])) continue;
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            Object o = param.args[1];
-                            if (!(o instanceof WindowManager.LayoutParams)) return;
-                            WindowManager.LayoutParams w = (WindowManager.LayoutParams) o;
-                            if (w.type != 2019) return;
-                            Context c = (Context) XposedHelpers.callMethod(param.args[0], "getContext");
-                            if (c != null && gestureNavEnabled(c) && !navMode3Key(c)) {
-                                param.setResult(null);
-                                XposedBridge.log(TAG + ": nav bar window blocked (gesture mode)");
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-            }
-            XposedBridge.log(TAG + ": systemui nav bar addView guarded");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hook systemui addView failed: " + t);
-        }
+        
         // 1. 清除 policy_control
         try {
             XposedHelpers.findAndHookMethod(
@@ -2406,7 +2750,7 @@ public class HookMain implements IXposedHookLoadPackage {
     private static volatile int sNavHeightPx = 20;
     private static volatile int sHintPercent = 60;
     private static volatile boolean sHintShow = true;
-    private static volatile boolean sRemoveLauncherPages = false;
+    private static volatile boolean sHideOtherPages = false;
     private static volatile boolean sGestureNavOn = true;
     private static volatile boolean sNavMode3Key;
     private static volatile int sNavModeCache = -1;
@@ -3274,7 +3618,7 @@ public class HookMain implements IXposedHookLoadPackage {
             cr.registerContentObserver(Settings.Global.getUriFor(KEY_HINT_WIDTH), false, observer);
             cr.registerContentObserver(Settings.Global.getUriFor(KEY_BACK_FIX), false, observer);
             cr.registerContentObserver(Settings.Global.getUriFor(KEY_HINT_SHOW), false, observer);
-            cr.registerContentObserver(Settings.Global.getUriFor(KEY_REMOVE_LAUNCHER_PAGES), false, observer);
+            cr.registerContentObserver(Settings.Global.getUriFor(KEY_HIDE_OTHER_PAGES), false, observer);
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": register settings failed: " + t);
         }
@@ -3297,7 +3641,7 @@ public class HookMain implements IXposedHookLoadPackage {
         int hp = Settings.Global.getInt(cr, KEY_HINT_WIDTH, 60);
         sHintPercent = Math.max(40, Math.min(80, hp));
         sHintShow = Settings.Global.getInt(cr, KEY_HINT_SHOW, 1) == 1;
-        sRemoveLauncherPages = Settings.Global.getInt(cr, KEY_REMOVE_LAUNCHER_PAGES, 0) == 1;
+        sHideOtherPages = Settings.Global.getInt(cr, KEY_HIDE_OTHER_PAGES, 0) == 1;
         int bw = Settings.Global.getInt(cr, KEY_BACK_WIDTH, DEFAULT_BACK_WIDTH);
         sBackWidthPx = Math.max(BACK_EDGE_MIN, Math.min(BACK_EDGE_MAX, bw));
     }

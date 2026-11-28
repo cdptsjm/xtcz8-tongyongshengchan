@@ -66,124 +66,48 @@ public class MainActivity extends Activity {
         subLp.setMargins(0, dp(2), 0, dp(16));
         root.addView(sub, subLp);
 
-        // 功能卡片: 下滑唤出状态栏
-        root.addView(buildSwitchCard(
-                "下滑唤出",
-                "状态栏默认隐藏，从顶部下滑唤出；关闭则常驻显示",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_PEEK, 1) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_PEEK, on ? 1 : 0);
-                    }
-                }));
+        addSection(root, "状态栏");
+        addSwitch(root, "下滑唤出", "状态栏默认隐藏，从顶部下滑唤出；关闭则常驻显示",
+                HookMain.KEY_PEEK, 1);
+        addSwitch(root, "屏蔽小天才下拉", "彻底禁用自带下拉控制中心，改用系统控制中心",
+                HookMain.KEY_BLOCK_XTC, 1);
+        addSwitch(root, "桌面原生下拉", "在桌面上拉直接唤出系统控制中心，并隐藏注入的状态栏",
+                HookMain.KEY_LAUNCHER_NATIVE, 1);
 
-        // 功能卡片: 屏蔽小天才下拉控制中心
-        root.addView(buildSwitchCard(
-                "屏蔽小天才下拉",
-                "彻底禁用自带下拉控制中心，改用系统控制中心",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_BLOCK_XTC, 1) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_BLOCK_XTC, on ? 1 : 0);
-                    }
-                }));
-
-        // 功能卡片: 桌面用原生下拉唤出系统控制中心
-        root.addView(buildSwitchCard(
-                "桌面原生下拉",
-                "开启后在桌面下拉直接唤出系统控制中心，并隐藏注入的状态栏",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_LAUNCHER_NATIVE, 1) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_LAUNCHER_NATIVE, on ? 1 : 0);
-                    }
-                }));
-
-
-        // 功能卡片: 左侧返回手势
-        root.addView(buildSwitchCard(
-                "左侧返回手势",
-                "从屏幕左边缘右滑显示返回箭头，松手直接返回；关闭则恢复原来的滑动关闭",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_BACK_GESTURE, 1) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_BACK_GESTURE, on ? 1 : 0);
-                    }
-                }));
-
-        // 功能卡片: 返回手势触摸条宽度(4~16px)
-        root.addView(buildBackWidthCard());
-
-        // 功能卡片: 返回键修复
-        root.addView(buildSwitchCard(
-                "返回键修复",
-                "开启：用系统按键注入执行返回（更底层）；关闭：用应用广播模拟返回",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_BACK_FIX, 1) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_BACK_FIX, on ? 1 : 0);
-                    }
-                }));
-
-        // 功能卡片: 导航方式(手势 / 三键)
-        root.addView(buildSwitchCard(
-                "三键导航",
-                "开启=底部三键导航（返回/主页/最近任务），关闭=手势导航；三键模式下会禁用返回手势和手势条",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_NAV_MODE, 0) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_NAV_MODE, on ? 1 : 0);
-                    }
-                }));
-
-        // 功能卡片: 底部手势条高度(12~24px)
+        addSection(root, "手势与导航");
+        addSwitch(root, "三键导航", "开启=底部三键导航；关闭=手势导航（三键模式下会禁用返回手势与手势条）",
+                HookMain.KEY_NAV_MODE, 0);
         root.addView(buildNavHeightCard());
-
-        // 功能卡片: 底部提示条长度(48~200px)
         root.addView(buildHintWidthCard());
+        addSwitch(root, "显示导航提示线", "关闭后底部手势提示线不再显示（不影响手势操作）",
+                HookMain.KEY_HINT_SHOW, 1);
+        addInfo(root, "导航栏隐藏由 systemplus 负责",
+                "本模块不再处理导航栏窗口。需要隐藏底部三键导航栏时，请在 systemplus 模块设置中开启对应开关。");
 
-        // 功能卡片: 显示导航提示线
-        root.addView(buildSwitchCard(
-                "显示导航提示线",
-                "关闭后底部手势提示线不再显示（不影响手势操作）",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_HINT_SHOW, 1) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_HINT_SHOW, on ? 1 : 0);
-                    }
-                }));
+        addSection(root, "返回");
+        addSwitch(root, "左侧返回手势", "从屏幕左边缘右滑显示返回箭头，松手返回；关闭则恢复原来的滑动关闭",
+                HookMain.KEY_BACK_GESTURE, 1);
+        root.addView(buildBackWidthCard());
+        addSwitch(root, "返回键修复", "开启：用系统按键注入执行返回（更底层）；关闭：用应用广播模拟返回",
+                HookMain.KEY_BACK_FIX, 1);
 
-        // 功能卡片: 移除桌面小组件/消息页
-        root.addView(buildSwitchCard(
-                "精简桌面页面",
-                "开启后桌面只保留：联系人 / 表盘 / 应用（移除消息页、个人中心、动态插件页）",
-                Settings.Global.getInt(getContentResolver(), HookMain.KEY_REMOVE_LAUNCHER_PAGES, 0) == 1,
-                new CompoundButton.OnCheckedChangeListener() {
-                    @Override
-                    public void onCheckedChanged(CompoundButton btn, boolean on) {
-                        saveInt(HookMain.KEY_REMOVE_LAUNCHER_PAGES, on ? 1 : 0);
-                    }
-                }));
+        addSection(root, "桌面");
+        addSwitch(root, "隐藏其他桌面页面", "开启后只保留联系人 / 表盘 / 应用，其余页面全部隐藏",
+                HookMain.KEY_HIDE_OTHER_PAGES, 0);
+        addSwitch(root, "联系人页使用系统通讯录", "桌面联系人页直接显示系统通讯录（添加联系人也写入系统通讯录）",
+                HookMain.KEY_SYSTEM_CONTACTS, 1);
+        addSwitch(root, "全局伪装已登录", "让桌面以为账号已登录/已绑定（无法登录 XTC 账号时使用）",
+                HookMain.KEY_FAKE_LOGIN, 0);
 
-        // 功能卡片: 组件上下间距
-        root.addView(buildCycleCard("组件上下间距", "上下间距", 
+        addSection(root, "控制中心");
+        root.addView(buildCycleCard("组件上下间距", "上下间距",
                 "点击切换：控制中心里组件之间的上下间距（默认 30%，100% 为原始间距）",
                 HookMain.KEY_GAP_PERCENT, new int[]{100, 70, 50, 40, 30, 20, 0}, 30));
-
-        // 功能卡片: 开关两排行高
         root.addView(buildCycleCard("开关行高", "行高",
                 "点击切换：两排开关之间的行高（默认 80%，越小两排图标越靠近）",
                 HookMain.KEY_ROW_PERCENT, new int[]{100, 90, 80, 70, 60, 50}, 80));
-
         TextView footer = new TextView(this);
-        footer.setText("更多功能开发中…\nv3.0 · 修改即时生效，无需重启");
+        footer.setText("更多功能开发中…\nv3.1 · 修改即时生效，无需重启");
         footer.setTextColor(SUB);
         footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         footer.setGravity(Gravity.CENTER);
@@ -447,6 +371,59 @@ public class MainActivity extends Activity {
         return card;
     }
 
+    /** 分组标题 */
+    private void addSection(LinearLayout root, String title) {
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(SUB);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tv.getPaint().setFakeBoldText(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), dp(18), 0, dp(6));
+        root.addView(tv, lp);
+    }
+
+    /** 提示卡片 */
+    private void addInfo(LinearLayout root, String title, String desc) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(CARD);
+        int p = dp(12);
+        card.setPadding(p, p, p, p);
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(TEXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        card.addView(tv);
+
+        TextView dv = new TextView(this);
+        dv.setText(desc);
+        dv.setTextColor(SUB);
+        dv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.setMargins(0, dp(6), 0, 0);
+        card.addView(dv, dlp);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(10));
+        root.addView(card, lp);
+    }
+    /** 通用开关卡片 */
+    private void addSwitch(LinearLayout root, String title, String desc,
+                           final String key, int def) {
+        root.addView(buildSwitchCard(title, desc,
+                Settings.Global.getInt(getContentResolver(), key, def) == 1,
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton btn, boolean on) {
+                        saveInt(key, on ? 1 : 0);
+                    }
+                }));
+    }
     /** 百分比循环卡片: 点击在 values 之间循环, 写入 Settings.Global */
     private LinearLayout buildCycleCard(String title, String unit, String desc,
                                         final String key, final int[] values, int def) {

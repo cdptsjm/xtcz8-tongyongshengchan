@@ -14,3 +14,7 @@ if [ -f "$MODDIR/tools/chrome-command-line" ]; then
     cp -f "$MODDIR/tools/chrome-command-line" /data/local/chrome-command-line
     chmod 644 /data/local/chrome-command-line
 fi
+# 伪装已绑定(与模块设置联动)
+if [ "$(settings get global z8sbf_fake_login)" = "1" ]; then
+    setprop persist.sys.bindstatus true
+fi
