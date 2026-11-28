@@ -57,3 +57,10 @@ docs/                修复验证与诊断文档
 
 - 本项目针对特定 ROM（XTC Z8，Android 8.1），部分 hook 依赖该 ROM 的类名/行为
 - 修改系统前请确保有 Magisk 与可用的恢复手段
+## 同步到 GitHub
+
+```powershell
+.\scripts\push.ps1 -Message "update"
+```
+
+脚本会通过 Windows OpenSSH 的密钥（默认 `D:\mindows\work\_anr\sshkey\key`，可用环境变量 `GIT_SSH_KEY` 覆盖）提交并推送。
