@@ -64,3 +64,11 @@ docs/                修复验证与诊断文档
 ```
 
 脚本会通过 Windows OpenSSH 的密钥（默认 `D:\mindows\work\_anr\sshkey\key`，可用环境变量 `GIT_SSH_KEY` 覆盖）提交并推送。
+## 发布 Release
+
+```powershell
+# 需要 Node（--use-system-ca）与 GitHub token（存放在仓库外的 D:\mindows\work\.github\config.json）
+node --use-system-ca .\scripts\github_release.js v3.0 Z8StatusBarFix_magisk.zip statusbarfix.apk
+```
+
+脚本会创建对应 tag 的 Release，并上传 zip 与 apk 作为附件。token 只从环境变量 `GITHUB_TOKEN` 或仓库外的配置文件读取，不会提交到仓库。
