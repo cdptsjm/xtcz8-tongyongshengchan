@@ -270,6 +270,16 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /** 获取当前应用 Context(兜底) */
+    private static Context currentAppCtx() {
+        try {
+            Object app = Class.forName("android.app.AndroidAppHelper")
+                    .getMethod("currentApplication").invoke(null);
+            return app instanceof Context ? (Context) app : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
     private static java.util.List<Object> filteredPages(java.util.List list, Context c) {
         java.util.List<Object> out = new java.util.ArrayList<Object>();
         if (list == null) return out;
@@ -2024,6 +2034,7 @@ public class HookMain implements IXposedHookLoadPackage {
                             Object a0 = param.args[0];
                             if (!(a0 instanceof java.util.List)) return;
                             Context c = sLauncherCtx;
+                            if (c == null) c = currentAppCtx();
                             if (c == null) return;
                             java.util.List list = (java.util.List) a0;
                             StringBuilder sbp = new StringBuilder();
