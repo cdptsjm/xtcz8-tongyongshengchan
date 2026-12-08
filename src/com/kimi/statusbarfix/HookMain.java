@@ -1852,6 +1852,41 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         XposedBridge.log(TAG + ": push service block installed");
+        // 直接拦截 PushServiceManager 的启动/绑定方法(e)
+        try {
+            int nh = 0;
+            for (String nm : new String[]{"com.xtc.hppc.cmt", "com.xtc.i3launcher.cmt"}) {
+                Class<?> cc = null;
+                try {
+                    cc = XposedHelpers.findClass(nm, lp.classLoader);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (final java.lang.reflect.Method m : cc.getDeclaredMethods()) {
+                    if (!"e".equals(m.getName())) continue;
+                    if (m.getParameterTypes().length != 0) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                if (sSystemCtx != null && Settings.Global.getInt(
+                                        sSystemCtx.getContentResolver(),
+                                        KEY_DISABLE_PUSH, 1) != 1) {
+                                    return;
+                                }
+                                param.setResult(null);
+                                XposedBridge.log(TAG + ": push cmt.e skipped");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    nh++;
+                }
+            }
+            XposedBridge.log(TAG + ": push cmt hooks x" + nh);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": push cmt hook failed: " + t);
+        }
         // 同时阻断 bindService(bind 也会拉起 PushService)
         try {
             XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
