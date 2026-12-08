@@ -759,6 +759,41 @@ public class HookMain implements IXposedHookLoadPackage {
 
 
     private void hookSystemServer(XC_LoadPackage.LoadPackageParam lp) {
+        // 拦截 XTC 写/清壁纸(防止重启后被写成黑图)
+        try {
+            Class<?> wms3 = XposedHelpers.findClass(
+                    "com.android.server.wallpaper.WallpaperManagerService", lp.classLoader);
+            int nw3 = 0;
+            for (final java.lang.reflect.Method m : wms3.getDeclaredMethods()) {
+                String mn = m.getName();
+                if (!"setWallpaper".equals(mn) && !"clearWallpaper".equals(mn)) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            int uid = android.os.Binder.getCallingUid();
+                            Object ipm = Class.forName("android.app.AppGlobals")
+                                    .getMethod("getPackageManager").invoke(null);
+                            String[] ps = (String[]) XposedHelpers.callMethod(
+                                    ipm, "getPackagesForUid", uid);
+                            if (ps == null) return;
+                            for (String s : ps) {
+                                if (s != null && s.startsWith("com.xtc")) {
+                                    param.setResult(null);
+                                    XposedBridge.log(TAG + ": blocked xtc wallpaper write " + s);
+                                    return;
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                nw3++;
+            }
+            XposedBridge.log(TAG + ": xtc wallpaper write block x" + nw3);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": wallpaper write block failed: " + t);
+        }
         // 看门狗: 桌面输入 ANR 时直接强制停止(不依赖弹窗流程)
         try {
             Class<?> ae = XposedHelpers.findClass(
@@ -5235,10 +5270,6 @@ public class HookMain implements IXposedHookLoadPackage {
         @Override
         protected void onDraw(android.graphics.Canvas cv) {
             super.onDraw(cv);
-            if (wp != null) {
-                wp.setBounds(0, 0, getWidth(), getHeight());
-                wp.draw(cv);
-            }
             android.graphics.Paint p = new android.graphics.Paint(
                     android.graphics.Paint.ANTI_ALIAS_FLAG);
             p.setColor(color);
