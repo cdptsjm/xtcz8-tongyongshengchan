@@ -198,6 +198,10 @@ public class HookMain implements IXposedHookLoadPackage {
     public static final String KEY_FACE_COLOR = "z8sbf_face_color";
     /** 是否显示桌面表盘文字 */
     public static final String KEY_FACE_SHOW = "z8sbf_face_show";
+    /** 禁用 IM 推送服务(PushService/InnerService) */
+    public static final String KEY_DISABLE_PUSH = "z8sbf_disable_push";
+    /** 开机 stopped 进程看门狗 */
+    public static final String KEY_BOOT_WATCHDOG = "z8sbf_boot_watchdog";
     public static final int FACE_COLOR_DEFAULT = 0xFF0078D7;
     static final String FACE_TAG = "z8sbf_face_tag";
     private static volatile java.lang.ref.WeakReference<Object> sTopActivity;
@@ -1742,7 +1746,193 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": deskclock hook failed: " + t);
         }
     }
+    private static byte[] readSmall(java.io.File f) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            byte[] b = new byte[512];
+            int n = in.read(b);
+            in.close();
+            if (n <= 0) return null;
+            byte[] o = new byte[n];
+            System.arraycopy(b, 0, o, 0, n);
+            return o;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+    /** 拦截 PushService/InnerService 启动 */
+    private static void blockPushStart(XC_MethodHook.MethodHookParam param) {
+        try {
+            if (sSystemCtx != null && Settings.Global.getInt(
+                    sSystemCtx.getContentResolver(), KEY_DISABLE_PUSH, 1) != 1) {
+                return;
+            }
+            Object a0 = param.args[0];
+            if (!(a0 instanceof android.content.Intent)) return;
+            android.content.Intent it = (android.content.Intent) a0;
+            android.content.ComponentName cn = it.getComponent();
+            if (cn == null) return;
+            String cls = cn.getClassName();
+            if (cls == null) return;
+            if (cls.contains("PushService") || cls.contains("InnerService")) {
+                param.setResult(null);
+                XposedBridge.log(TAG + ": push service blocked " + cls);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
     private void hookLauncher(XC_LoadPackage.LoadPackageParam lp) {
+        // 开机后守护: 桌面进程若被 SIGSTOP(状态 t) 或卡死, 直接杀掉重启
+        try {
+            final android.os.Handler wh =
+                    new android.os.Handler(android.os.Looper.getMainLooper());
+            wh.postDelayed(new Runnable() {
+                int tries = 0;
+                @Override
+                public void run() {
+                    try {
+                        tries++;
+                        if (sSystemCtx != null && Settings.Global.getInt(
+                                sSystemCtx.getContentResolver(), KEY_BOOT_WATCHDOG, 1) != 1) {
+                            return;
+                        }
+                        java.io.File[] ps = new java.io.File("/proc").listFiles();
+                        if (ps != null) {
+                            for (java.io.File d : ps) {
+                                String nm = d.getName();
+                                if (nm.length() == 0 || !Character.isDigit(nm.charAt(0))) continue;
+                                try {
+                                    byte[] cb = readSmall(new java.io.File(d, "cmdline"));
+                                    if (cb == null) continue;
+                                    String cmd = new String(cb).trim();
+                                    if (!"com.xtc.i3launcher".equals(cmd)) continue;
+                                    byte[] sb = readSmall(new java.io.File(d, "stat"));
+                                    if (sb == null) continue;
+                                    String st = new String(sb);
+                                    int p1 = st.indexOf(')');
+                                    if (p1 < 0 || p1 + 2 >= st.length()) continue;
+                                    char state = st.charAt(p1 + 2);
+                                    if (state == 't' || state == 'T') {
+                                        int pid = Integer.parseInt(nm);
+                                        XposedBridge.log(TAG + ": boot watchdog kill stuck launcher pid=" + pid);
+                                        android.os.Process.killProcess(pid);
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (tries < 30) wh.postDelayed(this, 10000);
+                }
+            }, 20000);
+            XposedBridge.log(TAG + ": boot watchdog armed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": boot watchdog failed: " + t);
+        }
+        // 禁用 IM 推送服务(PushService/InnerService): 切断开机 ANR 首环
+        try {
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "startService", android.content.Intent.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            blockPushStart(param);
+                        }
+                    });
+        } catch (Throwable ignored) {
+        }
+        try {
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "startForegroundService", android.content.Intent.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            blockPushStart(param);
+                        }
+                    });
+        } catch (Throwable ignored) {
+        }
+        XposedBridge.log(TAG + ": push service block installed");
+        // 同时阻断 bindService(bind 也会拉起 PushService)
+        try {
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "bindService", android.content.Intent.class,
+                    android.content.ServiceConnection.class, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                if (sSystemCtx != null && Settings.Global.getInt(
+                                        sSystemCtx.getContentResolver(),
+                                        KEY_DISABLE_PUSH, 1) != 1) {
+                                    return;
+                                }
+                                android.content.Intent it =
+                                        (android.content.Intent) param.args[0];
+                                if (it == null || it.getComponent() == null) return;
+                                String cls = it.getComponent().getClassName();
+                                if (cls != null && (cls.contains("PushService")
+                                        || cls.contains("InnerService"))) {
+                                    param.setResult(Boolean.FALSE);
+                                    XposedBridge.log(TAG + ": push bind blocked " + cls);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": push bind block installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": push bind block failed: " + t);
+        }
+        // 壁纸服务裁剪: 阻止 XTC 重新设置壁纸/拉起壁纸引擎
+        try {
+            int nb = 0;
+            for (String nm : new String[]{"com.xtc.hppc.bbu", "com.xtc.i3launcher.bbu"}) {
+                Class<?> bc = null;
+                try {
+                    bc = XposedHelpers.findClass(nm, lp.classLoader);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (final java.lang.reflect.Method m : bc.getDeclaredMethods()) {
+                    if (!"a".equals(m.getName())) continue;
+                    if (m.getParameterTypes().length != 0) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                            XposedBridge.log(TAG + ": wallpaper engine start blocked");
+                        }
+                    });
+                    nb++;
+                }
+            }
+            XposedBridge.log(TAG + ": wallpaper trim hooks x" + nb);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": wallpaper trim failed: " + t);
+        }
+
+        // 拦截启动 com.xtc.xws 的壁纸服务
+        try {
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "startService", android.content.Intent.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                android.content.Intent it = (android.content.Intent) param.args[0];
+                                if (it != null && it.getComponent() != null
+                                        && "com.xtc.xws".equals(
+                                                it.getComponent().getPackageName())) {
+                                    param.setResult(null);
+                                    XposedBridge.log(TAG + ": blocked xws service");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": xws block installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": xws block failed: " + t);
+        }
         sLauncherCl = lp.classLoader;
         // XTC 的锁屏/充电窗口(type 2002, 320x360, gravity TOP|LEFT)没有
         // FLAG_LAYOUT_IN_SCREEN, 会被状态栏 inset 下移(实测 y=30), 顶部露出

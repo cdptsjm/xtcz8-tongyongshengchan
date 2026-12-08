@@ -100,6 +100,10 @@ public class MainActivity extends Activity {
                 HookMain.KEY_FAKE_LOGIN, 0);
         addSwitch(root, "显示表盘文字", "关闭后桌面不再绘制时间/日期/电量（排查卡死时可关）",
                 HookMain.KEY_FACE_SHOW, 1);
+        addSwitch(root, "禁用 IM 推送服务", "关闭 PushService/InnerService，切断开机 ANR 链路（会失去手机消息推送）",
+                HookMain.KEY_DISABLE_PUSH, 1);
+        addSwitch(root, "开机看门狗", "桌面进程卡死(stopped)时自动重启桌面，恢复触控",
+                HookMain.KEY_BOOT_WATCHDOG, 1);
         root.addView(buildFaceColorCard());
 
         addSection(root, "控制中心");
