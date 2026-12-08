@@ -98,6 +98,9 @@ public class MainActivity extends Activity {
                 HookMain.KEY_SYSTEM_CONTACTS, 1);
         addSwitch(root, "全局伪装已登录", "让桌面以为账号已登录/已绑定（无法登录 XTC 账号时使用）",
                 HookMain.KEY_FAKE_LOGIN, 0);
+        addSwitch(root, "显示表盘文字", "关闭后桌面不再绘制时间/日期/电量（排查卡死时可关）",
+                HookMain.KEY_FACE_SHOW, 1);
+        root.addView(buildFaceColorCard());
 
         addSection(root, "控制中心");
         root.addView(buildCycleCard("组件上下间距", "上下间距",
@@ -119,6 +122,54 @@ public class MainActivity extends Activity {
         setContentView(scroll);
     }
 
+    /** 表盘文字颜色选择 */
+    private LinearLayout buildFaceColorCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackgroundColor(CARD);
+        int p = dp(12);
+        card.setPadding(p, p, p, p);
+
+        TextView title = new TextView(this);
+        title.setText("表盘文字颜色");
+        title.setTextColor(TEXT);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        card.addView(title);
+
+        TextView desc = new TextView(this);
+        desc.setText("点击色块立即生效");
+        desc.setTextColor(SUB);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        card.addView(desc);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] colors = {0xFF0078D7, 0xFFFFFFFF, 0xFF000000,
+                0xFFFFEB3B, 0xFF4CAF50, 0xFFFF9800, 0xFFE91E63};
+        for (final int col : colors) {
+            View v = new View(this);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(26), dp(26));
+            lp.setMargins(dp(4), dp(8), dp(4), 0);
+            v.setLayoutParams(lp);
+            v.setBackgroundColor(col);
+            v.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View x) {
+                    Settings.Global.putInt(getContentResolver(),
+                            HookMain.KEY_FACE_COLOR, col);
+                    Toast.makeText(MainActivity.this, "已应用", Toast.LENGTH_SHORT).show();
+                }
+            });
+            row.addView(v);
+        }
+        card.addView(row);
+
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.setMargins(0, 0, 0, dp(10));
+        card.setLayoutParams(clp);
+        return card;
+    }
     /** 顶条高度滑块: 8~16px */
     private LinearLayout buildTriggerCard() {
         LinearLayout card = new LinearLayout(this);

@@ -116,8 +116,14 @@ public class HookMain implements IXposedHookLoadPackage {
 
     private static final java.util.Set<String> sSystemNumbers =
             java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+    private static final java.util.Map<String, String> sNameToNumber =
+            java.util.Collections.synchronizedMap(new java.util.HashMap<String, String>());
     private static volatile boolean sEditMode;
     private static volatile ClassLoader sLauncherCl;
+    private static volatile String sAnrPn;
+    private static volatile boolean sWatchdogFired;
+    private static volatile boolean sContactsObserverOn;
+    private static volatile Object sAppendActivity;
     /** 记录每个 View 的原始上下间距, 便于反复调整/还原 */
     private static final WeakHashMap<View, int[]> sSpacingOrigins =
             new WeakHashMap<View, int[]>();
@@ -188,6 +194,12 @@ public class HookMain implements IXposedHookLoadPackage {
     public static final String KEY_SYSTEM_CONTACTS = "z8sbf_system_contacts";
     /** 内部状态: 状态栏是否处于显示(48px)状态, 供稳定 insets 使用 */
     public static final String KEY_BAR_SHOWN = "z8sbf_bar_shown";
+    /** 表盘文字颜色 */
+    public static final String KEY_FACE_COLOR = "z8sbf_face_color";
+    /** 是否显示桌面表盘文字 */
+    public static final String KEY_FACE_SHOW = "z8sbf_face_show";
+    public static final int FACE_COLOR_DEFAULT = 0xFF0078D7;
+    static final String FACE_TAG = "z8sbf_face_tag";
     private static volatile java.lang.ref.WeakReference<Object> sTopActivity;
     private static volatile boolean sBackReceiverRegistered;
     private static volatile int sBackOnCache = -1;
@@ -211,6 +223,10 @@ public class HookMain implements IXposedHookLoadPackage {
             hookLauncher(lp);
         } else if ("com.android.settings".equals(lp.packageName)) {
             hookSettings(lp);
+        } else if ("com.deepseek.chat".equals(lp.packageName)) {
+            hookDeepSeek(lp);
+        } else if ("com.android.packageinstaller".equals(lp.packageName)) {
+            hookPackageInstaller(lp);
         } else if ("com.google.android.deskclock".equals(lp.packageName)) {
             hookDeskClock(lp);
         } else if ("com.android.chrome".equals(lp.packageName)) {
@@ -313,6 +329,105 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": add delete button failed: " + t);
         }
     }
+    private static String findText(android.view.ViewGroup vg, int depth) {
+        if (depth > 6) return null;
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            View ch = vg.getChildAt(i);
+            if (ch instanceof TextView) {
+                CharSequence cs = ((TextView) ch).getText();
+                if (cs != null && cs.length() > 0) return cs.toString();
+            }
+            if (ch instanceof android.view.ViewGroup) {
+                String s = findText((android.view.ViewGroup) ch, depth + 1);
+                if (s != null) return s;
+            }
+        }
+        return null;
+    }
+    /** 列出可安装 APK 的应用, 选择后用 root 设为默认安装器 */
+    private static void showInstallerPicker(final Context ctx) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            android.content.Intent probe = new android.content.Intent(
+                    android.content.Intent.ACTION_VIEW);
+            probe.setDataAndType(android.net.Uri.parse("file:///sdcard/z8sbf_probe.apk"),
+                    "application/vnd.android.package-archive");
+            java.util.List<android.content.pm.ResolveInfo> ris =
+                    pm.queryIntentActivities(probe, 0);
+            final java.util.LinkedHashSet<String> pkgs = new java.util.LinkedHashSet<String>();
+            for (android.content.pm.ResolveInfo ri : ris) {
+                pkgs.add(ri.activityInfo.packageName);
+            }
+            pkgs.add("com.android.packageinstaller");
+            final String[] names = pkgs.toArray(new String[0]);
+            new android.app.AlertDialog.Builder(ctx)
+                    .setTitle("默认安装器")
+                    .setItems(names, new android.content.DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(android.content.DialogInterface d, int which) {
+                            final String chosen = names[which];
+                            try {
+                                Settings.Global.putString(ctx.getContentResolver(),
+                                        "z8sbf_default_installer", chosen);
+                            } catch (Throwable ignored) {
+                            }
+                            XposedBridge.log(TAG + ": default installer -> " + chosen);
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": installer picker failed: " + t);
+        }
+    }
+    /** 选择要删除的系统联系人 */
+    private static void showDeletePicker(final Context ctx) {
+        try {
+            android.database.Cursor cur = ctx.getContentResolver().query(
+                    android.provider.ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    new String[]{
+                            android.provider.ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                            android.provider.ContactsContract.CommonDataKinds.Phone.NUMBER},
+                    null, null, null);
+            if (cur == null) return;
+            final java.util.ArrayList<String> names = new java.util.ArrayList<String>();
+            final java.util.ArrayList<String> numbers = new java.util.ArrayList<String>();
+            try {
+                while (cur.moveToNext()) {
+                    String nm = cur.getString(0);
+                    String num = cur.getString(1);
+                    if (num == null) continue;
+                    names.add((nm != null ? nm : num) + "\n" + num);
+                    numbers.add(num);
+                }
+            } finally {
+                cur.close();
+            }
+            if (names.isEmpty()) return;
+            final boolean[] checked = new boolean[names.size()];
+            new android.app.AlertDialog.Builder(ctx)
+                    .setTitle("删除联系人")
+                    .setMultiChoiceItems(names.toArray(new String[0]), checked,
+                            new android.content.DialogInterface.OnMultiChoiceClickListener() {
+                                @Override
+                                public void onClick(android.content.DialogInterface d, int which, boolean isChecked) {
+                                    checked[which] = isChecked;
+                                }
+                            })
+                    .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(android.content.DialogInterface d, int w) {
+                            for (int i = 0; i < checked.length; i++) {
+                                if (checked[i]) deleteSystemContact(ctx, numbers.get(i));
+                            }
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": delete picker failed: " + t);
+        }
+    }
     /** 删除系统通讯录联系人(按号码) */
     private static void deleteSystemContact(Context ctx, String number) {
         if (number == null || number.length() == 0) return;
@@ -382,6 +497,53 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         }
         return null;
+    }
+    private static void ensureContactsObserver(Context c) {
+        if (c == null || sContactsObserverOn) return;
+        try {
+            sContactsObserverOn = true;
+            final Context app = c;
+            final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+            final Runnable rr = new Runnable() {
+                @Override
+                public void run() {
+                    refreshContacts(app);
+                }
+            };
+            app.getContentResolver().registerContentObserver(
+                    android.provider.ContactsContract.Contacts.CONTENT_URI, true,
+                    new android.database.ContentObserver(h) {
+                        @Override
+                        public void onChange(boolean self) {
+                            h.removeCallbacks(rr);
+                            h.postDelayed(rr, 800);
+                        }
+                    });
+            try {
+                IntentFilter rf = new IntentFilter("com.kimi.statusbarfix.REFRESH_CONTACTS");
+                app.registerReceiver(new android.content.BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context ctx, Intent it) {
+                        refreshContacts(ctx);
+                    }
+                }, rf);
+            } catch (Throwable ignored) {
+            }
+            XposedBridge.log(TAG + ": contacts observer/receiver installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": contacts observer failed: " + t);
+        }
+    }
+    private static void refreshContacts(Context c) {
+        try {
+            Object ad = sContactsAdapter;
+            if (ad == null) return;
+            java.util.List<Object> list = buildSystemContacts(c);
+            XposedHelpers.callMethod(ad, "a", list, false);
+            XposedBridge.log(TAG + ": contacts refreshed " + list.size());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": refreshContacts failed: " + t);
+        }
     }
     /** 读取系统通讯录, 构造 DbContact 列表 */
     private static java.util.List<Object> buildSystemContacts(Context ctx) {
@@ -597,6 +759,118 @@ public class HookMain implements IXposedHookLoadPackage {
 
 
     private void hookSystemServer(XC_LoadPackage.LoadPackageParam lp) {
+        // 看门狗: 桌面输入 ANR 时直接强制停止(不依赖弹窗流程)
+        try {
+            Class<?> ae = XposedHelpers.findClass(
+                    "com.android.server.am.AppErrors", lp.classLoader);
+            int na = 0;
+            for (final java.lang.reflect.Method m : ae.getDeclaredMethods()) {
+                if (!"handleShowAnrUi".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object msg = param.args[0];
+                            Object obj = XposedHelpers.callMethod(msg, "getData");
+                            String pn = null;
+                            for (String fn : new String[]{"app", "processRecord"}) {
+                                try {
+                                    Object pr = XposedHelpers.getObjectField(obj, fn);
+                                    if (pr != null) {
+                                        pn = (String) XposedHelpers.getObjectField(pr, "processName");
+                                        if (pn != null) break;
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            if (pn != null && pn.contains("i3launcher")) {
+                                XposedBridge.log(TAG + ": watchdog(anr) killing " + pn);
+                                Object am = Class.forName("android.app.ActivityManagerNative")
+                                        .getMethod("getDefault").invoke(null);
+                                XposedHelpers.callMethod(am, "forceStopPackage", pn, 0);
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                na++;
+            }
+            XposedBridge.log(TAG + ": watchdog hooks x" + na);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": watchdog hook failed: " + t);
+        }
+
+        // 放行 REQUEST_INSTALL_PACKAGES 校验(应用商店/浏览器安装 APK 被拒)
+        try {
+            Class<?> pms2 = XposedHelpers.findClass(
+                    "com.android.server.pm.PackageManagerService", lp.classLoader);
+            int nc = 0;
+            for (final java.lang.reflect.Method m : pms2.getDeclaredMethods()) {
+                String mn = m.getName();
+                if (!"checkUidPermission".equals(mn) && !"checkPermission".equals(mn)
+                        && !"checkComponentPermission".equals(mn)) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                boolean permFirst = pt.length > 0 && pt[0] == String.class;
+                if (!permFirst) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object p0 = param.args[0];
+                            if (p0 != null && "android.permission.REQUEST_INSTALL_PACKAGES"
+                                    .equals(String.valueOf(p0))) {
+                                param.setResult(0);
+                                XposedBridge.log(TAG + ": install perm allowed by pms");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                nc++;
+            }
+            XposedBridge.log(TAG + ": pms install-perm hooks x" + nc);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": pms perm hook failed: " + t);
+        }
+        // 阻止 XTC 动态壁纸(表盘)覆盖用户设置的静态壁纸
+        try {
+            Class<?> wms = XposedHelpers.findClass(
+                    "com.android.server.wallpaper.WallpaperManagerService", lp.classLoader);
+            int nw = 0;
+            for (final java.lang.reflect.Method m : wms.getDeclaredMethods()) {
+                if (!"setWallpaperComponent".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 1) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object cn = param.args[0];
+                            if (cn == null) return;
+                            String pkg = (String) XposedHelpers.callMethod(cn, "getPackageName");
+                            String cls = "";
+                            try {
+                                cls = (String) XposedHelpers.callMethod(cn, "getClassName");
+                            } catch (Throwable ignored) {
+                            }
+                            String lc = cls == null ? "" : cls.toLowerCase();
+                            if ((pkg != null && (pkg.startsWith("com.xtc.clockwidget")
+                                    || pkg.startsWith("com.xtc.magiccloud")))
+                                    || lc.contains("clockwidget")
+                                    || lc.contains("wallpaperservice")) {
+                                param.setResult(Boolean.FALSE);
+                                XposedBridge.log(TAG + ": blocked xtc wallpaper " + pkg + "/" + cls);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                nw++;
+            }
+            XposedBridge.log(TAG + ": xtc wallpaper block x" + nw);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": wallpaper block failed: " + t);
+        }
         // 顶部下滑: 和导航栏同一套系统手势监听(旁路, 不占触摸区域)。
         // 回调实现在 PhoneWindowManager 的匿名内部类里(SystemGesturesPointerEventListener.Callbacks),
         // 所以先等监听器构造完, 再对它的 mCallbacks 实例类挂 onSwipeFromTop。
@@ -908,6 +1182,77 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hook interceptKey failed: " + t);
         }
+        // 直接屏蔽 AppNotRespondingDialog(桌面进程)
+        try {
+            final Class<?> dlg = XposedHelpers.findClass(
+                    "com.android.server.am.AppNotRespondingDialog", lp.classLoader);
+            for (final java.lang.reflect.Constructor<?> ctor : dlg.getDeclaredConstructors()) {
+                XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            String pn = null;
+                            for (Object a : param.args) {
+                                if (a == null) continue;
+                                for (String fn : new String[]{"processName"}) {
+                                    try {
+                                        pn = (String) XposedHelpers.getObjectField(a, fn);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                if (pn == null) {
+                                    for (String fn : new String[]{"app", "proc", "processRecord"}) {
+                                        try {
+                                            Object pr = XposedHelpers.getObjectField(a, fn);
+                                            if (pr != null) {
+                                                pn = (String) XposedHelpers.getObjectField(pr, "processName");
+                                                if (pn != null) break;
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                }
+                                if (pn != null) break;
+                            }
+                            if (pn != null) {
+                                sAnrPn = pn;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            }
+            XposedHelpers.findAndHookMethod(android.app.Dialog.class, "show", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!param.thisObject.getClass().getName().contains("AppNotRespondingDialog")) return;
+                        Object pn = sAnrPn;
+                        XposedBridge.log(TAG + ": ANR dialog show pn=" + pn);
+                        if (pn != null && String.valueOf(pn).contains("i3launcher")) {
+                            param.setResult(null);
+                            XposedBridge.log(TAG + ": ANR watchdog killing launcher");
+                            try {
+                                Object am = Class.forName("android.app.ActivityManagerNative")
+                                        .getMethod("getDefault").invoke(null);
+                                XposedHelpers.callMethod(am, "forceStopPackage",
+                                        String.valueOf(pn), 0);
+                                XposedBridge.log(TAG + ": launcher force-stopped");
+                            } catch (Throwable t2) {
+                                XposedBridge.log(TAG + ": watchdog force-stop failed: " + t2);
+                            }
+                        } else if (pn != null && String.valueOf(pn).contains("deepseek")) {
+                            param.setResult(null);
+                            XposedBridge.log(TAG + ": ANR dialog suppressed pn=" + pn);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": AppNotRespondingDialog hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": anr dialog class hook failed: " + t);
+        }
         // 屏蔽桌面 :push 进程的 ANR 弹窗(startForegroundService 未及时 startForeground)
         try {
             Class<?> ae = XposedHelpers.findClass("com.android.server.am.AppErrors", lp.classLoader);
@@ -958,6 +1303,57 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": anr hook failed: " + t);
         }
+        // 默认安装器: Xposed 层把 APK 安装意图重定向到选定应用
+        try {
+            Class<?> pms = XposedHelpers.findClass(
+                    "com.android.server.pm.PackageManagerService", lp.classLoader);
+            int n = 0;
+            for (final Method m : pms.getDeclaredMethods()) {
+                if (!"resolveIntent".equals(m.getName())) continue;
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length < 4 || p[0] != android.content.Intent.class) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            android.content.Intent it = (android.content.Intent) param.args[0];
+                            if (it == null) return;
+                            boolean inst = android.content.Intent.ACTION_INSTALL_PACKAGE
+                                    .equals(it.getAction());
+                            if (!inst && android.content.Intent.ACTION_VIEW.equals(it.getAction())) {
+                                String type = it.getType();
+                                inst = type != null && type.contains("package-archive");
+                            }
+                            if (!inst) return;
+                            Context sc = sSystemCtx;
+                            if (sc == null) return;
+                            final String chosen = Settings.Global.getString(
+                                    sc.getContentResolver(), "z8sbf_default_installer");
+                            if (chosen == null || chosen.length() == 0) return;
+                            android.content.Intent probe = new android.content.Intent(it);
+                            probe.setComponent(null);
+                            probe.setPackage(chosen);
+                            Object res = XposedHelpers.callMethod(param.thisObject,
+                                    "queryIntentActivities", probe, it.getType(), 0, 0);
+                            java.util.List list = (java.util.List) res;
+                            if (list == null || list.isEmpty()) return;
+                            Object ri = list.get(0);
+                            android.content.pm.ActivityInfo ai =
+                                    (android.content.pm.ActivityInfo) XposedHelpers.getObjectField(ri, "activityInfo");
+                            if (ai == null) return;
+                            it.setComponent(new android.content.ComponentName(
+                                    ai.packageName, ai.name));
+                            XposedBridge.log(TAG + ": install intent -> " + ai.packageName);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": installer redirect hooks=" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": installer redirect hook failed: " + t);
+        }
         // v3.0: 移除了 PhoneWindowManager.adjustSystemUiVisibilityLw 的"剥掉
         // FULLSCREEN/IMMERSIVE"hook —— 它会把所有应用强制变成非全屏。
         // 现在全屏应用可以正常隐藏状态栏, 状态栏的常驻由下面的 hideLw 拦截保证。
@@ -1001,6 +1397,275 @@ public class HookMain implements IXposedHookLoadPackage {
 
     /* ---------------- 启动器侧: 屏蔽 XTC 下拉 ---------------- */
 
+    /** DeepSeek: 禁用数美风控 SDK(其 native 库 libsmsdk.so 在此 ROM 上崩溃) */
+    private void hookDeepSeek(XC_LoadPackage.LoadPackageParam lp) {
+        // 绕过 systemplus 对 Editor.prepareCursorControllers 的反射替换(会因 API33 类缺失崩溃)
+        try {
+            Class<?> ed = XposedHelpers.findClass("android.widget.Editor", lp.classLoader);
+            int ne = 0;
+            for (Method m : ed.getDeclaredMethods()) {
+                if (!"prepareCursorControllers".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(null);
+                    }
+                });
+                ne++;
+            }
+            XposedBridge.log(TAG + ": deepseek editor bypass x" + ne);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": deepseek editor bypass failed: " + t);
+        }
+        try {
+            java.lang.reflect.Method[] ms = new java.lang.reflect.Method[0];
+            Class<?> sdk = null;
+            for (String nm : new String[]{
+                    "com.ishumei.smantifraud.dfp.SMSDK",
+                    "com.ishumei.smantifraud.IServiceImp",
+                    "com.ishumei.smantifraud.AbsDetector",
+                    "com.ishumei.smantifraud.SmAntiFraud"}) {
+                try {
+                    sdk = XposedHelpers.findClass(nm, lp.classLoader);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (final java.lang.reflect.Method m : sdk.getDeclaredMethods()) {
+                    if (m.getReturnType() == void.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(null);
+                            }
+                        });
+                    } else if (m.getReturnType() == boolean.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(Boolean.FALSE);
+                            }
+                        });
+                    } else if (m.getReturnType() == int.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(0);
+                            }
+                        });
+                    }
+                }
+                XposedBridge.log(TAG + ": deepseek sdk hooked " + nm);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": deepseek sdk hook failed: " + t);
+        }
+    }
+    /** 安装器诊断: 记录启动意图与 finish 时机 */
+    private void hookPackageInstaller(XC_LoadPackage.LoadPackageParam lp) {
+        // 修复: 第三方应用 startActivity 启动时 getCallingPackage() 为空 -> 权限校验失败
+        try {
+            XposedBridge.log(TAG + ": installer hooks start");
+            // 诊断2: 记录 installer 实际走的权限校验
+            try {
+                Class<?> impl = XposedHelpers.findClass(
+                        "android.app.ContextImpl", lp.classLoader);
+                for (final Method m : impl.getDeclaredMethods()) {
+                    if (!"checkPermission".equals(m.getName())) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                XposedBridge.log(TAG + ": ctx.checkPermission "
+                                        + java.util.Arrays.toString(param.args) + " = " + param.getResult());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+                Class<?> proxy = XposedHelpers.findClass(
+                        "android.content.pm.IPackageManager$Stub$Proxy", lp.classLoader);
+                for (final Method m : proxy.getDeclaredMethods()) {
+                    if (!"checkPermission".equals(m.getName())) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                XposedBridge.log(TAG + ": pmProxy.checkPermission "
+                                        + java.util.Arrays.toString(param.args) + " = " + param.getResult());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+                XposedBridge.log(TAG + ": installer perm diag2 installed");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": perm diag2 failed: " + t);
+            }
+            // 诊断: 记录安装器的权限校验
+            try {
+                Class<?> apm = XposedHelpers.findClass(
+                        "android.app.ApplicationPackageManager", lp.classLoader);
+                for (final Method m : apm.getDeclaredMethods()) {
+                    if (!"checkPermission".equals(m.getName())) continue;
+                    if (m.getParameterTypes().length != 2) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                XposedBridge.log(TAG + ": checkPermission(" + param.args[0]
+                                        + "," + param.args[1] + ") = " + param.getResult());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
+            XposedHelpers.findAndHookMethod(android.app.Activity.class, "getCallingPackage",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (param.getResult() != null) return;
+                                if (!param.thisObject.getClass().getName()
+                                        .startsWith("com.android.packageinstaller")) return;
+                                Object pkg = null;
+                                try {
+                                    pkg = XposedHelpers.callMethod(param.thisObject,
+                                            "getLaunchedFromPackage");
+                                } catch (Throwable ignored) {
+                                }
+                                if (pkg == null) {
+                                    try {
+                                        Object uid = XposedHelpers.callMethod(param.thisObject,
+                                                "getLaunchedFromUid");
+                                        Object app = Class.forName("android.app.AndroidAppHelper")
+                                                .getMethod("currentApplication").invoke(null);
+                                        if (app != null && uid != null) {
+                                            pkg = ((Context) app).getPackageManager()
+                                                    .getNameForUid((Integer) uid);
+                                        }
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                if (pkg != null) {
+                                    param.setResult(pkg);
+                                    XposedBridge.log(TAG + ": installer callingPackage -> " + pkg);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": installer callingPackage hook failed: " + t);
+        }
+        try {
+            Class<?> is = XposedHelpers.findClass(
+                    "com.android.packageinstaller.InstallStart", lp.classLoader);
+            XposedHelpers.findAndHookMethod(is, "onCreate", android.os.Bundle.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                android.content.Intent it = ((android.app.Activity) param.thisObject).getIntent();
+                                XposedBridge.log(TAG + ": installer intent act=" + it.getAction()
+                                        + " data=" + it.getData() + " type=" + it.getType()
+                                        + " flags=0x" + Integer.toHexString(it.getFlags())
+                                        + " extras=" + it.getExtras());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": installer diagnostics installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": installer diagnostics failed: " + t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(android.app.Activity.class, "finish",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                if (param.thisObject.getClass().getName()
+                                        .startsWith("com.android.packageinstaller")) {
+                                    StringBuilder sb = new StringBuilder();
+                                    StackTraceElement[] st = new Throwable().getStackTrace();
+                                    for (int si = 0; si < st.length && si < 8; si++) {
+                                        sb.append(" | ").append(st[si].getClassName()).append(".").append(st[si].getMethodName());
+                                    }
+                                    XposedBridge.log(TAG + ": installer finish "
+                                            + param.thisObject.getClass().getSimpleName() + sb);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable ignored) {
+        }
+        // REQUEST_INSTALL_PACKAGES 校验放行(否则第三方应用启动安装会被拒)
+        try {
+            Class<?> apm = XposedHelpers.findClass(
+                    "android.app.ApplicationPackageManager", lp.classLoader);
+            int nh = 0;
+            for (Method m : apm.getDeclaredMethods()) {
+                if (!"checkPermission".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 2) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object p0 = param.args[0];
+                            if (p0 != null && "android.permission.REQUEST_INSTALL_PACKAGES"
+                                    .equals(String.valueOf(p0))) {
+                                param.setResult(0);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                nh++;
+            }
+            XposedBridge.log(TAG + ": installer perm bypass x" + nh);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": installer perm bypass failed: " + t);
+        }
+        // content:// 安装意图: 复制到本地文件后以 file:// 重新分发
+        try {
+            Class<?> is4 = XposedHelpers.findClass(
+                    "com.android.packageinstaller.InstallStart", lp.classLoader);
+            XposedHelpers.findAndHookMethod(is4, "onCreate", android.os.Bundle.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                android.app.Activity act = (android.app.Activity) param.thisObject;
+                                android.content.Intent it = act.getIntent();
+                                android.net.Uri d = it.getData();
+                                if (d == null || !"content".equals(d.getScheme())) return;
+                                String type = it.getType();
+                                if (type == null || !type.contains("package-archive")) return;
+                                java.io.File out = new java.io.File(act.getCacheDir(), "z8sbf_install.apk");
+                                java.io.InputStream in = act.getContentResolver().openInputStream(d);
+                                java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
+                                byte[] buf = new byte[8192];
+                                int n;
+                                while ((n = in.read(buf)) > 0) fo.write(buf, 0, n);
+                                fo.close();
+                                in.close();
+                                it.setDataAndType(android.net.Uri.fromFile(out), type);
+                                it.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                XposedBridge.log(TAG + ": installer content->file " + out);
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + ": installer content->file failed: " + t);
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": installer content fix installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": installer content fix failed: " + t);
+        }
+
+    }
     /** 时钟: 屏蔽 ShortcutManager 为空导致的崩溃(该 ROM 无 shortcut 服务) */
     private void hookDeskClock(XC_LoadPackage.LoadPackageParam lp) {
         try {
@@ -1019,6 +1684,25 @@ public class HookMain implements IXposedHookLoadPackage {
                 n++;
             }
             XposedBridge.log(TAG + ": deskclock shortcut update skipped x" + n);
+            try {
+                Class<?> aue = XposedHelpers.findClass("aue", lp.classLoader);
+                int n2 = 0;
+                for (Method m2 : aue.getDeclaredMethods()) {
+                    if (!"a".equals(m2.getName())) continue;
+                    if (m2.getParameterTypes().length != 0) continue;
+                    if (m2.getReturnType() != Void.class) continue;
+                    XposedBridge.hookMethod(m2, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(null);
+                        }
+                    });
+                    n2++;
+                }
+                XposedBridge.log(TAG + ": deskclock updateShortcuts skipped x" + n2);
+            } catch (Throwable t2) {
+                XposedBridge.log(TAG + ": deskclock aue hook failed: " + t2);
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": deskclock hook failed: " + t);
         }
@@ -1157,6 +1841,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
+                        installFace((android.app.Activity) param.thisObject);
                         final Context c = sLauncherCtx;
                         if (c == null) return;
                         if (Settings.Global.getInt(c.getContentResolver(),
@@ -1187,6 +1872,224 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": HomeActivity.onResume hooked (light)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": home resume hook failed: " + t);
+        }
+        // 诊断: 每次 Fragment onResume 打印类名(定位联系人页真实适配器)
+        try {
+            XposedHelpers.findAndHookMethod("android.support.v4.app.Fragment", lp.classLoader,
+                    "onResume", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                XposedBridge.log(TAG + ": fragmentResume "
+                                        + param.thisObject.getClass().getSimpleName());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fragment resume hook failed: " + t);
+        }
+        // 编辑模式: 在联系人页加一个「删除联系人」入口
+        try {
+            Class<?> frag3 = null;
+            for (String nm : new String[]{
+                    "com.xtc.i3launcher.other.newContact.view.OSContactFragment",
+                    "com.xtc.hppc.other.newContact.view.OSContactFragment"}) {
+                try {
+                    frag3 = XposedHelpers.findClass(nm, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (frag3 != null) {
+                for (Method m : frag3.getDeclaredMethods()) {
+                    if (!m.getName().toLowerCase().contains("editmode")) continue;
+                    if (m.getParameterTypes().length != 1) continue;
+                    if (m.getParameterTypes()[0] != boolean.class) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                boolean on = (Boolean) param.args[0];
+                                View fv = (View) XposedHelpers.callMethod(param.thisObject, "getView");
+                                if (fv == null) return;
+                                ViewGroup root = (ViewGroup) fv;
+                                Object tag = root.getTag(0x5A380004);
+                                if (on) {
+                                    if (tag != null) return;
+                                    TextView btn = new TextView(root.getContext());
+                                    btn.setText("删除联系人");
+                                    btn.setTextColor(0xFFFFFFFF);
+                                    btn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11);
+                                    btn.setGravity(android.view.Gravity.CENTER);
+                                    btn.setBackgroundColor(0xCCE53935);
+                                    int w = (int) (root.getContext().getResources()
+                                            .getDisplayMetrics().density * 70);
+                                    int h = (int) (root.getContext().getResources()
+                                            .getDisplayMetrics().density * 26);
+                                    android.widget.FrameLayout.LayoutParams lp =
+                                            new android.widget.FrameLayout.LayoutParams(w, h);
+                                    lp.gravity = android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL;
+                                    lp.bottomMargin = (int) (root.getContext().getResources()
+                                            .getDisplayMetrics().density * 8);
+                                    btn.setLayoutParams(lp);
+                                    btn.setOnClickListener(new View.OnClickListener() {
+                                        @Override
+                                        public void onClick(View v) {
+                                            showDeletePicker(v.getContext());
+                                        }
+                                    });
+                                    root.addView(btn);
+                                    root.setTag(0x5A380004, btn);
+                                    XposedBridge.log(TAG + ": delete entry added");
+                                } else if (tag != null) {
+                                    root.removeView((View) tag);
+                                    root.setTag(0x5A380004, null);
+                                }
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + ": delete entry failed: " + t);
+                            }
+                        }
+                    });
+                    XposedBridge.log(TAG + ": edit mode hooked " + m.getName());
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": edit mode hook failed: " + t);
+        }
+        // 联系人磁贴左上角「-」删除(网格适配器)
+        try {
+            Class<?> cxjA = null;
+            for (String nm2 : new String[]{
+                    "com.xtc.i3launcher.cxj$a", "com.xtc.hppc.cxj$a"}) {
+                try {
+                    cxjA = XposedHelpers.findClass(nm2, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (cxjA != null) {
+                int hn2 = 0;
+                for (final Method m : cxjA.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length != 2 || p[1] != int.class) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object holder = param.args[0];
+                                View item = (View) XposedHelpers.getObjectField(holder, "itemView");
+                                if (item == null || !(item instanceof android.view.ViewGroup)) return;
+                                android.view.ViewGroup vg = (android.view.ViewGroup) item;
+                                if (vg.getTag(0x5A380005) != null) return;
+                                String text = findText(vg, 0);
+                                if (sInsetLogCount < 60) {
+                                    sInsetLogCount++;
+                                    XposedBridge.log(TAG + ": tile text=" + text);
+                                }
+                                if (text == null) return;
+                                final String num = sNameToNumber.get(text.trim());
+                                if (num == null) return;
+                                final Context c = sLauncherCtx;
+                                if (c == null) return;
+                                TextView del = new TextView(c);
+                                del.setText("−");
+                                del.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 16);
+                                del.setTextColor(0xFFFFFFFF);
+                                del.setGravity(android.view.Gravity.CENTER);
+                                del.setBackgroundColor(0xCCE53935);
+                                int s = (int) (c.getResources().getDisplayMetrics().density * 20);
+                                del.setLayoutParams(new android.view.ViewGroup.LayoutParams(s, s));
+                                del.setOnClickListener(new View.OnClickListener() {
+                                    @Override
+                                    public void onClick(final View v) {
+                                        new android.app.AlertDialog.Builder(c)
+                                                .setMessage("删除联系人?")
+                                                .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                                                    @Override
+                                                    public void onClick(android.content.DialogInterface d, int w) {
+                                                        deleteSystemContact(c, num);
+                                                        ((View) v.getParent()).setVisibility(View.GONE);
+                                                    }
+                                                })
+                                                .setNegativeButton("取消", null)
+                                                .show();
+                                    }
+                                });
+                                vg.addView(del);
+                                vg.setTag(0x5A380005, del);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    hn2++;
+                }
+                XposedBridge.log(TAG + ": contact tile hooks=" + hn2);
+            } else {
+                XposedBridge.log(TAG + ": cxj$a not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": contact tile hook failed: " + t);
+        }
+                ensureContactsObserver(sLauncherCtx);
+
+        // XTC 添加联系人页面: 保存后自动关闭
+        try {
+            Class<?> app = null;
+            for (String nm : new String[]{
+                    "com.xtc.i3launcher.other.newContact.view.AppendContactActivity",
+                    "com.xtc.hppc.other.newContact.view.AppendContactActivity"}) {
+                try {
+                    app = XposedHelpers.findClass(nm, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (app != null) {
+                XposedHelpers.findAndHookMethod(app, "onCreate", android.os.Bundle.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                sAppendActivity = param.thisObject;
+                            }
+                        });
+                XposedBridge.log(TAG + ": append contact activity hooked");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": append contact activity hook failed: " + t);
+        }
+        // 联系人页创建时注册 observer(确保有 Context)
+        try {
+            Class<?> frag = null;
+            for (String nm : new String[]{
+                    "com.xtc.i3launcher.other.newContact.view.OSContactFragment",
+                    "com.xtc.hppc.other.newContact.view.OSContactFragment"}) {
+                try {
+                    frag = XposedHelpers.findClass(nm, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (frag != null) {
+                XposedHelpers.findAndHookMethod(frag, "onCreateView",
+                        android.view.LayoutInflater.class, android.view.ViewGroup.class,
+                        android.os.Bundle.class, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    Object v = param.getResult();
+                                    if (v instanceof View) {
+                                        ensureContactsObserver(((View) v).getContext());
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        });
+                XposedBridge.log(TAG + ": contacts fragment onCreateView hooked");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": contacts onCreateView hook failed: " + t);
         }
         // 全局伪装已登录/已绑定
         try {
@@ -1312,7 +2215,7 @@ public class HookMain implements IXposedHookLoadPackage {
                 break;
             }
             XposedBridge.log(TAG + ": contacts adapter hooked=" + hooked);
-        } catch (Throwable t) {
+} catch (Throwable t) {
             XposedBridge.log(TAG + ": contacts adapter hook failed: " + t);
         }
 
@@ -1334,6 +2237,19 @@ public class HookMain implements IXposedHookLoadPackage {
                             if (Settings.Global.getInt(c.getContentResolver(),
                                     KEY_SYSTEM_CONTACTS, 1) != 1) return;
                             insertSystemContact(c, (String) param.args[0], (String) param.args[1]);
+                            final Object act = sAppendActivity;
+                            if (act != null) {
+                                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                        new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                try {
+                                                    XposedHelpers.callMethod(act, "finish");
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                        }, 600);
+                            }
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + ": add contact hook failed: " + t);
                         }
@@ -1513,8 +2429,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         }
                     }
                 });
-                XposedBridge.log(TAG + ": contact row long-click hooked");
-                break;
+                XposedBridge.log(TAG + ": contact row hooked " + m.getName());
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": contact row hook failed: " + t);
@@ -1799,8 +2714,72 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.hookMethod(target, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (sSettingsInvokeBroken) return;
-                    try {
+                        if (sSettingsInvokeBroken) return;
+                        try {
+                            try {
+                                Object pref0 = param.args[0];
+                                String key0 = String.valueOf(XposedHelpers.callMethod(pref0, "getKey"));
+                                String title0 = String.valueOf(XposedHelpers.callMethod(pref0, "getTitle"));
+                                if ((key0 != null && key0.toLowerCase().contains("assist"))
+                                        || (title0 != null && (title0.contains("助手") || title0.contains("语音")))) {
+                                    XposedHelpers.callMethod(pref0, "setTitle", "默认软件包安装器");
+                                    String inst = "com.android.packageinstaller";
+                                    try {
+                                        Object app0 = Class.forName("android.app.AndroidAppHelper")
+                                                .getMethod("currentApplication").invoke(null);
+                                        if (app0 != null) {
+                                            android.content.pm.PackageManager pm0 =
+                                                    ((Context) app0).getPackageManager();
+                                            try {
+                                                pm0.getPackageInfo("com.android.packageinstaller", 0);
+                                            } catch (Throwable e1) {
+                                                inst = "未找到安装器";
+                                            }
+                                        }
+                                    } catch (Throwable ignoredN) {
+                                    }
+                                    XposedHelpers.callMethod(pref0, "setSummary", inst);
+                                    XposedHelpers.callMethod(pref0, "setEnabled", Boolean.TRUE);
+                                    try {
+                                        android.content.Intent pi = new android.content.Intent(
+                                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                        pi.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        XposedHelpers.callMethod(pref0, "setFragment", (Object) null);
+                                        XposedHelpers.callMethod(pref0, "setIntent", pi);
+                                        ClassLoader cl0 = pref0.getClass().getClassLoader();
+                                        Class<?> li = Class.forName(
+                                                "android.support.v7.preference.Preference$OnPreferenceClickListener",
+                                                false, cl0);
+                                        Object proxy = java.lang.reflect.Proxy.newProxyInstance(cl0,
+                                                new Class<?>[]{li}, new java.lang.reflect.InvocationHandler() {
+                                                    @Override
+                                                    public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                                                        try {
+                                                            Object app = Class.forName("android.app.AndroidAppHelper")
+                                                                    .getMethod("currentApplication").invoke(null);
+                                                            if (app != null) {
+                                                                android.content.Intent i2 = new android.content.Intent(
+                                                                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                                                i2.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                                                ((Context) app).startActivity(i2);
+                                                                XposedBridge.log(TAG + ": installer row -> unknown sources (proxy)");
+                                                            }
+                                                        } catch (Throwable ignored) {
+                                                        }
+                                                        return "onPreferenceClick".equals(m.getName())
+                                                                ? Boolean.TRUE : null;
+                                                    }
+                                                });
+                                        XposedHelpers.callMethod(pref0, "setOnPreferenceClickListener", proxy);
+                                    } catch (Throwable ignoredI) {
+                                        XposedBridge.log(TAG + ": installer click proxy failed: " + ignoredI);
+                                    }
+                                    XposedBridge.log(TAG + ": assistant row -> package installer");
+                                    param.setResult(null);
+                                    return;
+                                }
+                            } catch (Throwable ignored0) {
+                            }
                         Object pref = XposedBridge.invokeOriginalMethod(
                                 param.method, param.thisObject, param.args);
                         param.setResult(pref);
@@ -1829,6 +2808,162 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": hook settings failed: " + t);
         }
 
+        // 助手相关控制器: search 服务缺失导致崩溃, 直接禁用相关偏好
+        try {
+            Class<?> assistUtils = XposedHelpers.findClass(
+                    "com.android.internal.app.AssistUtils", lp.classLoader);
+            for (final Method m : assistUtils.getDeclaredMethods()) {
+                if (!"getAssistComponentForUser".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object r = XposedBridge.invokeOriginalMethod(
+                                    param.method, param.thisObject, param.args);
+                            param.setResult(r);
+                        } catch (Throwable t) {
+                            param.setResult(null);
+                        }
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": AssistUtils guarded");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": AssistUtils hook failed: " + t);
+        }
+        try {
+            Class<?> flash = XposedHelpers.findClass(
+                    "com.android.settings.applications.assist.AssistFlashScreenPreferenceController",
+                    lp.classLoader);
+            for (Method fm : flash.getDeclaredMethods()) {
+                if (!"isAvailable".equals(fm.getName())) continue;
+                XposedBridge.hookMethod(fm, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        param.setResult(Boolean.FALSE);
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": AssistFlashScreenPreferenceController disabled");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": assist flash hook failed: " + t);
+        }
+        // 默认应用页: 该行点击 -> 安装未知应用(允许其他应用安装 APK)
+        try {
+            Class<?> ctrl2 = XposedHelpers.findClass(
+                    "com.android.settings.applications.defaultapps.DefaultAppPreferenceController",
+                    lp.classLoader);
+            int hn3 = 0;
+            for (final Method m : ctrl2.getDeclaredMethods()) {
+                if (!"handlePreferenceTreeClick".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 1) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object pref = param.args[0];
+                            String key = String.valueOf(XposedHelpers.callMethod(pref, "getKey"));
+                            String title = String.valueOf(XposedHelpers.callMethod(pref, "getTitle"));
+                            if ((key != null && key.toLowerCase().contains("assist"))
+                                    || (title != null && (title.contains("助手") || title.contains("语音")
+                                    || title.contains("安装器")))) {
+                                Object app = Class.forName("android.app.AndroidAppHelper")
+                                        .getMethod("currentApplication").invoke(null);
+                                if (app != null) {
+                                    android.content.Intent i2 = new android.content.Intent(
+                                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                    i2.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                    ((Context) app).startActivity(i2);
+                                    XposedBridge.log(TAG + ": installer row -> unknown sources");
+                                }
+                                param.setResult(Boolean.TRUE);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                hn3++;
+            }
+            XposedBridge.log(TAG + ": default app click hooks=" + hn3);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": default app click hook failed: " + t);
+        }
+        // 助手默认应用控制器(子类) 点击拦截
+        try {
+            Class<?> ctrl3 = null;
+            for (String nm3 : new String[]{
+                    "com.android.settings.applications.defaultapps.AssistDefaultAppPreferenceController"}) {
+                try {
+                    ctrl3 = XposedHelpers.findClass(nm3, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (ctrl3 != null) {
+                int hn4 = 0;
+                for (final Method m : ctrl3.getDeclaredMethods()) {
+                    if (!"handlePreferenceTreeClick".equals(m.getName())) continue;
+                    if (m.getParameterTypes().length != 1) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object app = Class.forName("android.app.AndroidAppHelper")
+                                        .getMethod("currentApplication").invoke(null);
+                                if (app != null) {
+                                    android.content.Intent i2 = new android.content.Intent(
+                                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                    i2.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                    ((Context) app).startActivity(i2);
+                                    XposedBridge.log(TAG + ": installer row -> unknown sources (sub)");
+                                }
+                                param.setResult(Boolean.TRUE);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    hn4++;
+                }
+                XposedBridge.log(TAG + ": assist controller click hooks=" + hn4);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": assist controller hook failed: " + t);
+        }
+        // 助手设置页 -> 自动跳转到「安装未知应用」
+        try {
+            Class<?> asst = null;
+            for (String nm4 : new String[]{
+                    "com.android.settings.applications.assist.AssistSettings",
+                    "com.android.settings.applications.assist.AssistSettingsActivity"}) {
+                try {
+                    asst = XposedHelpers.findClass(nm4, lp.classLoader);
+                    break;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (asst != null) {
+                XposedHelpers.findAndHookMethod(asst, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object app = Class.forName("android.app.AndroidAppHelper")
+                                    .getMethod("currentApplication").invoke(null);
+                            if (app != null) {
+                                showInstallerPicker((Context) app);
+                                XposedHelpers.callMethod(param.thisObject, "finish");
+                                XposedBridge.log(TAG + ": assist settings -> installer chooser");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                XposedBridge.log(TAG + ": AssistSettings hooked");
+            } else {
+                XposedBridge.log(TAG + ": AssistSettings not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": AssistSettings hook failed: " + t);
+        }
         // 「默认应用」页里 "助手和语音输入" 行会通过 AssistUtils 取 search 服务,
         // 而该 ROM 没有 search 服务 -> ServiceNotFoundException -> 整页崩溃。
         // 这里兜底: 任何默认应用行刷新失败, 就把该行标成"不可用", 不让页面崩掉。
@@ -1851,6 +2986,70 @@ public class HookMain implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (sSettingsInvokeBroken) return;
                         try {
+                            try {
+                                Object pref0 = param.args[0];
+                                String key0 = String.valueOf(XposedHelpers.callMethod(pref0, "getKey"));
+                                String title0 = String.valueOf(XposedHelpers.callMethod(pref0, "getTitle"));
+                                if ((key0 != null && key0.toLowerCase().contains("assist"))
+                                        || (title0 != null && (title0.contains("助手") || title0.contains("语音")))) {
+                                    XposedHelpers.callMethod(pref0, "setTitle", "默认软件包安装器");
+                                    String inst = "com.android.packageinstaller";
+                                    try {
+                                        Object app0 = Class.forName("android.app.AndroidAppHelper")
+                                                .getMethod("currentApplication").invoke(null);
+                                        if (app0 != null) {
+                                            android.content.pm.PackageManager pm0 =
+                                                    ((Context) app0).getPackageManager();
+                                            try {
+                                                pm0.getPackageInfo("com.android.packageinstaller", 0);
+                                            } catch (Throwable e1) {
+                                                inst = "未找到安装器";
+                                            }
+                                        }
+                                    } catch (Throwable ignoredN) {
+                                    }
+                                    XposedHelpers.callMethod(pref0, "setSummary", inst);
+                                    XposedHelpers.callMethod(pref0, "setEnabled", Boolean.TRUE);
+                                    try {
+                                        android.content.Intent pi = new android.content.Intent(
+                                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                        pi.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                        XposedHelpers.callMethod(pref0, "setFragment", (Object) null);
+                                        XposedHelpers.callMethod(pref0, "setIntent", pi);
+                                        ClassLoader cl0 = pref0.getClass().getClassLoader();
+                                        Class<?> li = Class.forName(
+                                                "android.support.v7.preference.Preference$OnPreferenceClickListener",
+                                                false, cl0);
+                                        Object proxy = java.lang.reflect.Proxy.newProxyInstance(cl0,
+                                                new Class<?>[]{li}, new java.lang.reflect.InvocationHandler() {
+                                                    @Override
+                                                    public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                                                        try {
+                                                            Object app = Class.forName("android.app.AndroidAppHelper")
+                                                                    .getMethod("currentApplication").invoke(null);
+                                                            if (app != null) {
+                                                                android.content.Intent i2 = new android.content.Intent(
+                                                                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                                                i2.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                                                                ((Context) app).startActivity(i2);
+                                                                XposedBridge.log(TAG + ": installer row -> unknown sources (proxy)");
+                                                            }
+                                                        } catch (Throwable ignored) {
+                                                        }
+                                                        return "onPreferenceClick".equals(m.getName())
+                                                                ? Boolean.TRUE : null;
+                                                    }
+                                                });
+                                        XposedHelpers.callMethod(pref0, "setOnPreferenceClickListener", proxy);
+                                    } catch (Throwable ignoredI) {
+                                        XposedBridge.log(TAG + ": installer click proxy failed: " + ignoredI);
+                                    }
+                                    XposedBridge.log(TAG + ": assistant row -> package installer");
+                                    param.setResult(null);
+                                    return;
+                                }
+                            } catch (Throwable ignored0) {
+                            }
                             Object r = XposedBridge.invokeOriginalMethod(
                                     param.method, param.thisObject, param.args);
                             param.setResult(r);
@@ -3573,10 +4772,12 @@ public class HookMain implements IXposedHookLoadPackage {
             @Override
             public void onChange(boolean selfChange) {
                 controller.applyMode(Settings.Global.getInt(cr, KEY_PEEK, 1) == 1);
+        controller.bootHideRetry();
             }
         };
         cr.registerContentObserver(Settings.Global.getUriFor(KEY_PEEK), false, observer);
         controller.applyMode(Settings.Global.getInt(cr, KEY_PEEK, 1) == 1);
+        controller.bootHideRetry();
         XposedBridge.log(TAG + ": status bar content injected, peek controller ready");
     }
 
@@ -3881,6 +5082,23 @@ public class HookMain implements IXposedHookLoadPackage {
             refreshHandle();
         }
 
+        /** 开机后状态栏可能被系统重新设为 48px, 多次重试隐藏 */
+        void bootHideRetry() {
+            final int[] delays = {1500, 4000, 8000, 15000, 30000, 60000};
+            for (final int d : delays) {
+                handler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (peekEnabled && !panelOpen && !desktopHidden && !touching) {
+                                hide();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }, d);
+            }
+        }
         void onUserTouchStart() {
             touching = true;
             handler.removeCallbacks(autoHide);
@@ -3945,6 +5163,120 @@ public class HookMain implements IXposedHookLoadPackage {
                     }
                 }
             });
+        }
+    }
+
+    static class FaceView extends android.view.View {
+        private final java.text.SimpleDateFormat hm =
+                new java.text.SimpleDateFormat("HH:mm");
+        private final java.text.SimpleDateFormat md =
+                new java.text.SimpleDateFormat("M月d日");
+        private final String[] wd = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+        private int color = FACE_COLOR_DEFAULT;
+        private android.graphics.drawable.Drawable wp;
+        private int battery = -1;
+        private final android.os.Handler h =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        private final Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                invalidate();
+                h.postDelayed(this, 15000);
+            }
+        };
+        private final android.content.BroadcastReceiver br =
+                new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, android.content.Intent i) {
+                try {
+                    int lvl = i.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
+                    int scale = i.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
+                    if (lvl >= 0 && scale > 0) battery = lvl * 100 / scale;
+                    invalidate();
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+
+        FaceView(Context c) {
+            super(c);
+            try {
+                if (Settings.Global.getInt(c.getContentResolver(), KEY_FACE_SHOW, 1) != 1) {
+                    setVisibility(GONE);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                color = Settings.Global.getInt(c.getContentResolver(),
+                        KEY_FACE_COLOR, FACE_COLOR_DEFAULT);
+            } catch (Throwable ignored) {
+            }
+            try {
+                c.registerReceiver(br, new android.content.IntentFilter(
+                        android.content.Intent.ACTION_BATTERY_CHANGED));
+            } catch (Throwable ignored) {
+            }
+            h.postDelayed(tick, 15000);
+        }
+
+        /** 重新读取系统壁纸, 由桌面 onResume 触发 */
+        void reload() {
+            try {
+                android.app.WallpaperManager wm =
+                        (android.app.WallpaperManager) getContext()
+                                .getSystemService(Context.WALLPAPER_SERVICE);
+                wp = wm == null ? null : wm.getDrawable();
+            } catch (Throwable t) {
+                wp = null;
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas cv) {
+            super.onDraw(cv);
+            if (wp != null) {
+                wp.setBounds(0, 0, getWidth(), getHeight());
+                wp.draw(cv);
+            }
+            android.graphics.Paint p = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            p.setColor(color);
+            p.setTextAlign(android.graphics.Paint.Align.CENTER);
+            int w = getWidth();
+            long now = System.currentTimeMillis();
+            p.setShadowLayer(5f, 2f, 2f, 0xCC000000);
+            p.setTextSize(82f);
+            cv.drawText(hm.format(new java.util.Date(now)), w / 2f, 145f, p);
+            p.setTextSize(25f);
+            java.util.Calendar cal = java.util.Calendar.getInstance();
+            String line = md.format(new java.util.Date(now)) + " "
+                    + wd[cal.get(java.util.Calendar.DAY_OF_WEEK) - 1];
+            cv.drawText(line, w / 2f, 195f, p);
+            p.setTextSize(23f);
+            cv.drawText(battery >= 0 ? (battery + "%") : "--%", w / 2f, 225f, p);
+        }
+    }
+
+    /** 在桌面根布局最底层插入表盘文字层 */
+    private static void installFace(android.app.Activity act) {
+        try {
+            android.view.ViewGroup content =
+                    (android.view.ViewGroup) act.findViewById(android.R.id.content);
+            if (content == null) return;
+            android.view.View old = content.findViewWithTag(FACE_TAG);
+            if (old instanceof FaceView) {
+                ((FaceView) old).reload();
+                return;
+            }
+            FaceView fv = new FaceView(act);
+            fv.setTag(FACE_TAG);
+            content.addView(fv, 0, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            XposedBridge.log(TAG + ": watch face installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": watch face install failed: " + t);
         }
     }
 }
