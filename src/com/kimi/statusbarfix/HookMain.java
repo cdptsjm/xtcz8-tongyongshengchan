@@ -1008,7 +1008,30 @@ public class HookMain implements IXposedHookLoadPackage {
         if (sLockView != null) return;
         try {
             final android.widget.FrameLayout root = new android.widget.FrameLayout(ctx);
-            root.setBackgroundColor(0xC0000000);
+            root.setBackgroundColor(0xFF000000);
+            // 自绘壁纸, 避免透出当前应用界面
+            final android.widget.ImageView wp = new android.widget.ImageView(ctx);
+            wp.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            try {
+                android.app.WallpaperManager wmgr =
+                        android.app.WallpaperManager.getInstance(ctx);
+                android.graphics.drawable.Drawable d = null;
+                try {
+                    d = wmgr.getDrawable();
+                } catch (Throwable ignored) {
+                }
+                if (d != null) wp.setImageDrawable(d);
+                else XposedBridge.log(TAG + ": lock wallpaper null");
+            } catch (Throwable ignored) {
+            }
+            root.addView(wp, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            android.view.View scrim = new android.view.View(ctx);
+            scrim.setBackgroundColor(0x99000000);
+            root.addView(scrim, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
 
             final android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
             box.setOrientation(android.widget.LinearLayout.VERTICAL);
