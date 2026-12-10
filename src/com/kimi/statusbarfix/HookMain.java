@@ -1024,7 +1024,6 @@ public class HookMain implements IXposedHookLoadPackage {
                 if (rid != 0) icon.setImageDrawable(mc.getResources().getDrawable(rid));
             } catch (Throwable ignored) {
             }
-            box.addView(icon, new android.widget.LinearLayout.LayoutParams(74, 74));
 
             final android.widget.TextView time = new android.widget.TextView(ctx);
             time.setTextColor(0xFFFFFFFF);
@@ -1060,6 +1059,11 @@ public class HookMain implements IXposedHookLoadPackage {
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
             hlp.topMargin = 26;
             box.addView(hint, hlp);
+
+            android.widget.LinearLayout.LayoutParams ilp =
+                    new android.widget.LinearLayout.LayoutParams(74, 74);
+            ilp.topMargin = 8;
+            box.addView(icon, ilp);
 
             root.addView(box, new android.widget.FrameLayout.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
