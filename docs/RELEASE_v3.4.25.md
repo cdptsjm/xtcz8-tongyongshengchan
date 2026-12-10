@@ -42,3 +42,12 @@
 adb install -r statusbarfix.apk
 adb reboot
 ```
+
+## 发行资产
+
+| 文件 | 说明 |
+|---|---|
+| `statusbarfix.apk` | 模块本体（v3.4.25 / versionCode 43） |
+| `Z8StatusBarFix_magisk.zip` | Magisk 模块包 |
+| `RealVNC_Patched_v4.9.2.apk` | RealVNC Viewer 小屏/ShortcutManager 兼容补丁版 |
+| `Pedometer_v1.0.apk` | 自研轻量计步 App（步数/距离/心率/厂商传感器页） |
