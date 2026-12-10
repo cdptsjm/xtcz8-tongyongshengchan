@@ -220,6 +220,12 @@ public class HookMain implements IXposedHookLoadPackage {
         hookAllAppsBack(lp);
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
+        try {
+            if (lp.packageName != null && lp.packageName.startsWith("com.xtc")) {
+                hookXtcTimeoutWrites(lp);
+            }
+        } catch (Throwable ignored) {
+        }
         // 目标包专属逻辑
         if ("android".equals(lp.packageName)) {
             hookSystemServer(lp);
@@ -387,6 +393,35 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": " + tag + " account stub installed");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": " + tag + " account stub failed: " + t);
+        }
+    }
+    /** 阻止 XTC 修改 screen_off_timeout (以 LineageOS/用户设置为准) */
+    private static void hookXtcTimeoutWrites(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> sys = XposedHelpers.findClass(
+                    "android.provider.Settings$System", lp.classLoader);
+            int n = 0;
+            for (final java.lang.reflect.Method m : sys.getDeclaredMethods()) {
+                if (!"putInt".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 3) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object name = param.args[1];
+                            if ("screen_off_timeout".equals(name)) {
+                                param.setResult(Boolean.FALSE);
+                                XposedBridge.log(TAG + ": blocked xtc screen_off_timeout write");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": xtc timeout write hooks x" + n + " (" + lp.packageName + ")");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": xtc timeout hook failed: " + t);
         }
     }
     /** 全局拦截 KeyguardLock.disableKeyguard(), 观察 AOSP 锁屏是否出现 */
@@ -924,17 +959,29 @@ public class HookMain implements IXposedHookLoadPackage {
             final android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
             box.setOrientation(android.widget.LinearLayout.VERTICAL);
             box.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
-            android.widget.FrameLayout.LayoutParams blp =
-                    new android.widget.FrameLayout.LayoutParams(
-                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                            android.view.ViewGroup.LayoutParams.MATCH_PARENT);
-            box.setPadding(0, 40, 0, 0);
+            box.setPadding(0, 46, 0, 0);
+
+            final android.widget.ImageView icon = new android.widget.ImageView(ctx);
+            try {
+                android.content.Context mc = ctx.createPackageContext(
+                        "com.kimi.statusbarfix", 0);
+                int rid = mc.getResources().getIdentifier(
+                        "ic_unlock_circle", "drawable", "com.kimi.statusbarfix");
+                if (rid != 0) icon.setImageDrawable(mc.getResources().getDrawable(rid));
+            } catch (Throwable ignored) {
+            }
+            box.addView(icon, new android.widget.LinearLayout.LayoutParams(74, 74));
 
             final android.widget.TextView time = new android.widget.TextView(ctx);
             time.setTextColor(0xFFFFFFFF);
             time.setTextSize(56);
             time.setGravity(android.view.Gravity.CENTER);
-            box.addView(time);
+            android.widget.LinearLayout.LayoutParams tlp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.topMargin = 12;
+            box.addView(time, tlp);
 
             final android.widget.TextView date = new android.widget.TextView(ctx);
             date.setTextColor(0xFFB0B0B0);
@@ -957,10 +1004,12 @@ public class HookMain implements IXposedHookLoadPackage {
                     new android.widget.LinearLayout.LayoutParams(
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-            hlp.topMargin = 30;
+            hlp.topMargin = 26;
             box.addView(hint, hlp);
 
-            root.addView(box, blp);
+            root.addView(box, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
 
             final Runnable tick = new Runnable() {
                 @Override
@@ -987,18 +1036,46 @@ public class HookMain implements IXposedHookLoadPackage {
             };
             tick.run();
 
+            final Runnable resetAnim = new Runnable() {
+                @Override
+                public void run() {
+                    ironicon_reset(icon);
+                }
+            };
+
             root.setOnTouchListener(new View.OnTouchListener() {
                 float y0 = -1;
 
                 @Override
                 public boolean onTouch(View v, android.view.MotionEvent e) {
-                    if (e.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                    int act = e.getAction();
+                    if (act == android.view.MotionEvent.ACTION_DOWN) {
                         y0 = e.getY();
-                    } else if (e.getAction() == android.view.MotionEvent.ACTION_UP) {
-                        if (y0 > 0 && y0 - e.getY() > 40) {
-                            hideAospLock(ctx);
-                        }
+                        icon.animate().cancel();
+                    } else if (act == android.view.MotionEvent.ACTION_MOVE) {
+                        if (y0 < 0) return true;
+                        float d = y0 - e.getY();
+                        if (d < 0) d = 0;
+                        icon.setTranslationY(-d);
+                        float a = 1f - d / 220f;
+                        if (a < 0.2f) a = 0.2f;
+                        icon.setAlpha(a);
+                    } else if (act == android.view.MotionEvent.ACTION_UP
+                            || act == android.view.MotionEvent.ACTION_CANCEL) {
+                        float d = y0 < 0 ? 0 : (y0 - e.getY());
                         y0 = -1;
+                        if (d > 40) {
+                            icon.animate().translationY(-260f).alpha(0f)
+                                    .setDuration(220)
+                                    .withEndAction(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            hideAospLock(ctx);
+                                        }
+                                    }).start();
+                        } else {
+                            resetAnim.run();
+                        }
                     }
                     return true;
                 }
@@ -1010,7 +1087,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     new android.view.WindowManager.LayoutParams(
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                            2004, // TYPE_KEYGUARD
+                            2004,
                             android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN
                                     | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                             android.graphics.PixelFormat.TRANSLUCENT);
@@ -1022,6 +1099,11 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": aosp lock show failed: " + t);
         }
+    }
+
+    /** 图标回弹动画 */
+    private static void ironicon_reset(final android.widget.ImageView icon) {
+        icon.animate().translationY(0f).alpha(1f).setDuration(200).start();
     }
 
     static void hideAospLock(Context ctx) {
