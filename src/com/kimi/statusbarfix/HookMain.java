@@ -218,6 +218,7 @@ public class HookMain implements IXposedHookLoadPackage {
         // 所有进程: 返回手势相关(屏蔽 SwipeDismissLayout + BACK 广播接收)
         hookSwipeDismiss(lp);
         hookAllAppsBack(lp);
+        try { hookShortcutStub(lp); } catch (Throwable ignored) { }
         // 目标包专属逻辑
         if ("android".equals(lp.packageName)) {
             hookSystemServer(lp);
@@ -227,7 +228,27 @@ public class HookMain implements IXposedHookLoadPackage {
             hookLauncher(lp);
         } else if ("com.android.settings".equals(lp.packageName)) {
             hookSettings(lp);
-        } else if ("com.deepseek.chat".equals(lp.packageName)) {
+        } else if ("com.microsoft.rdc.android".equals(lp.packageName)) {
+            XposedBridge.log(TAG + ": rdp branch entered");
+            hookAccountStub(lp, "rdp");        } else if ("com.google.android.apps.fitness".equals(lp.packageName)) {
+            hookFitness(lp);        } else if ("amirz.rootless.nexuslauncher".equals(lp.packageName)) {
+            // 兼容: Pixel Launcher 的 AppSearchProvider 在小屏上创建 0 尺寸位图崩溃
+            try {
+                Class<?> asp = XposedHelpers.findClass(
+                        "com.google.android.apps.nexuslauncher.search.AppSearchProvider",
+                        lp.classLoader);
+                XposedHelpers.findAndHookMethod(asp, "onCreate",
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(Boolean.TRUE);
+                                XposedBridge.log(TAG + ": AppSearchProvider.onCreate skipped");
+                            }
+                        });
+                XposedBridge.log(TAG + ": nexus launcher provider guard installed");
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": nexus provider guard failed: " + t);
+            }        } else if ("com.deepseek.chat".equals(lp.packageName)) {
             hookDeepSeek(lp);
         } else if ("com.android.packageinstaller".equals(lp.packageName)) {
             hookPackageInstaller(lp);
@@ -238,6 +259,184 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /** Google Fit: 系统无 AccountManagerService, 提供空账号桩并跳过账号监听注册 */
+    private void hookFitness(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            final Class<?> iface = Class.forName("android.accounts.IAccountManager", false, lp.classLoader);
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    lp.classLoader, new Class<?>[]{iface},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                            Class<?> rt = m.getReturnType();
+                            if (rt == void.class) return null;
+                            if (rt == boolean.class) return false;
+                            if (rt == int.class) return 0;
+                            if (rt == long.class) return 0L;
+                            if (rt.isArray()) {
+                                return java.lang.reflect.Array.newInstance(rt.getComponentType(), 0);
+                            }
+                            if (java.util.List.class.isAssignableFrom(rt)) {
+                                return new java.util.ArrayList<Object>();
+                            }
+                            return null;
+                        }
+                    });
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "getSystemService", String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!"account".equals(String.valueOf(param.args[0]))) return;
+                                Object r = param.getResult();
+                                if (r != null) return;
+                                Class<?> amc = Class.forName("android.accounts.AccountManager",
+                                        false, lp.classLoader);
+                                for (java.lang.reflect.Constructor<?> ctor : amc.getDeclaredConstructors()) {
+                                    Class<?>[] pt = ctor.getParameterTypes();
+                                    if (pt.length >= 2 && pt[0] == android.content.Context.class) {
+                                        ctor.setAccessible(true);
+                                        Object[] args = new Object[pt.length];
+                                        args[0] = param.thisObject instanceof android.content.Context
+                                                ? param.thisObject
+                                                : Class.forName("android.app.AndroidAppHelper")
+                                                        .getMethod("currentApplication").invoke(null);
+                                        args[1] = proxy;
+                                        for (int i = 2; i < pt.length; i++) args[i] = null;
+                                        param.setResult(ctor.newInstance(args));
+                                        XposedBridge.log(TAG + ": fitness stub AccountManager created");
+                                        return;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": fitness account stub installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fitness stub failed: " + t);
+        }
+        try {
+            Class<?> efk = XposedHelpers.findClass("efk", lp.classLoader);
+            int n = 0;
+            for (final java.lang.reflect.Method m : efk.getDeclaredMethods()) {
+                if (!"b".equals(m.getName())) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(null);
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": fitness efk.b hooks x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fitness efk hook failed: " + t);
+        }
+    }
+    /** 系统无 AccountManagerService: 提供空账号桩 */
+    private void hookAccountStub(XC_LoadPackage.LoadPackageParam lp, final String tag) {
+        try {
+            final Class<?> iface = Class.forName("android.accounts.IAccountManager", false, lp.classLoader);
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    lp.classLoader, new Class<?>[]{iface},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                            Class<?> rt = m.getReturnType();
+                            if (rt == void.class) return null;
+                            if (rt == boolean.class) return false;
+                            if (rt == int.class) return 0;
+                            if (rt == long.class) return 0L;
+                            if (rt.isArray()) {
+                                return java.lang.reflect.Array.newInstance(rt.getComponentType(), 0);
+                            }
+                            if (java.util.List.class.isAssignableFrom(rt)) {
+                                return new java.util.ArrayList<Object>();
+                            }
+                            return null;
+                        }
+                    });
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "getSystemService", String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!"account".equals(String.valueOf(param.args[0]))) return;
+                                if (param.getResult() != null) return;
+                                Class<?> amc = Class.forName("android.accounts.AccountManager",
+                                        false, lp.classLoader);
+                                for (java.lang.reflect.Constructor<?> ctor : amc.getDeclaredConstructors()) {
+                                    Class<?>[] pt = ctor.getParameterTypes();
+                                    if (pt.length >= 2 && pt[0] == android.content.Context.class) {
+                                        ctor.setAccessible(true);
+                                        Object[] args = new Object[pt.length];
+                                        args[0] = param.thisObject;
+                                        args[1] = proxy;
+                                        param.setResult(ctor.newInstance(args));
+                                        XposedBridge.log(TAG + ": " + tag + " stub AccountManager created");
+                                        return;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": " + tag + " account stub installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": " + tag + " account stub failed: " + t);
+        }
+    }
+    /** 系统无 shortcut 服务: 返回空 ShortcutManager 桩, 避免 getSystemService 为 null 崩溃 */
+    private static void hookShortcutStub(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            final Class<?> iface = Class.forName("android.content.pm.IShortcutService",
+                    false, lp.classLoader);
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    lp.classLoader, new Class<?>[]{iface},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                            Class<?> rt = m.getReturnType();
+                            if (rt == void.class) return null;
+                            if (rt == boolean.class) return false;
+                            if (rt == int.class) return 0;
+                            if (rt == long.class) return 0L;
+                            if (rt.isArray()) {
+                                return java.lang.reflect.Array.newInstance(rt.getComponentType(), 0);
+                            }
+                            if (java.util.List.class.isAssignableFrom(rt)) {
+                                return new java.util.ArrayList<Object>();
+                            }
+                            return null;
+                        }
+                    });
+            XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
+                    "getSystemService", String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!"shortcut".equals(String.valueOf(param.args[0]))) return;
+                                if (param.getResult() != null) return;
+                                Class<?> smc = Class.forName("android.content.pm.ShortcutManager",
+                                        false, lp.classLoader);
+                                for (java.lang.reflect.Constructor<?> ctor : smc.getDeclaredConstructors()) {
+                                    Class<?>[] pt = ctor.getParameterTypes();
+                                    if (pt.length == 2 && pt[1] == iface) {
+                                        ctor.setAccessible(true);
+                                        param.setResult(ctor.newInstance(param.thisObject, proxy));
+                                        return;
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            // 静默: 部分进程可能没有该类
+        }
+    }
     /** 屏幕高度(px), 取系统 Resources, 兜底 360 */
     private static int screenHeight() {
         try {
