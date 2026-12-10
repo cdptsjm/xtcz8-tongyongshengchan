@@ -719,6 +719,44 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": keyguard mediator fix failed: " + t);
         }
     }
+    /** 我们的锁屏开启时, 隐藏 XTC 自绘锁屏视图 */
+    private void hookXtcLockSuppress(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            int n = 0;
+            for (String nm : new String[]{"com.xtc.keyguard.UnlockGui",
+                    "com.xtc.keyguard.UnlockViewImpl"}) {
+                final Class<?> cls;
+                try {
+                    cls = XposedHelpers.findClass(nm, lp.classLoader);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                for (final java.lang.reflect.Constructor<?> ctor : cls.getDeclaredConstructors()) {
+                    XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!(param.thisObject instanceof View)) return;
+                                View v = (View) param.thisObject;
+                                boolean on = android.provider.Settings.Global.getInt(
+                                        v.getContext().getContentResolver(),
+                                        "z8sbf_aosp_lock", 1) == 1;
+                                if (on) {
+                                    v.setVisibility(View.GONE);
+                                    XposedBridge.log(TAG + ": xtc lock view suppressed");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    n++;
+                }
+            }
+            XposedBridge.log(TAG + ": xtc lock suppress hooks x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": xtc lock suppress failed: " + t);
+        }
+    }
     private static Object sKgMediator;
 
     /** 实验: 手动创建并启动 SystemUI KeyguardViewMediator, 再触发显示 */
@@ -837,6 +875,166 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": KeyguardService.onCreated hooked");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": keyguard service hook failed: " + t);
+        }
+    }
+    /* ---------------- AOSP 风格锁屏 (SystemUI 自绘窗口) ---------------- */
+
+    private static final String KEY_AOSP_LOCK = "z8sbf_aosp_lock";
+    private static View sLockView;
+    private static android.os.Handler sLockHandler;
+
+    /** 在 SystemUI 进程内注册锁屏控制 */
+    private void installAospLock(final Context ctx) {
+        try {
+            sLockHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+            android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, android.content.Intent i) {
+                    String a = i == null ? "" : i.getAction();
+                    if (android.content.Intent.ACTION_SCREEN_OFF.equals(a)) {
+                        showAospLock(ctx);
+                    }
+                }
+            };
+            android.content.IntentFilter f = new android.content.IntentFilter();
+            f.addAction(android.content.Intent.ACTION_SCREEN_OFF);
+            ctx.registerReceiver(r, f);
+            XposedBridge.log(TAG + ": aosp lock installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": aosp lock install failed: " + t);
+        }
+    }
+
+    private static boolean aospLockEnabled(Context ctx) {
+        try {
+            return android.provider.Settings.Global.getInt(
+                    ctx.getContentResolver(), KEY_AOSP_LOCK, 1) == 1;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static void showAospLock(final Context ctx) {
+        if (!aospLockEnabled(ctx)) return;
+        if (sLockView != null) return;
+        try {
+            final android.widget.FrameLayout root = new android.widget.FrameLayout(ctx);
+            root.setBackgroundColor(0xC0000000);
+
+            final android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            box.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            android.widget.FrameLayout.LayoutParams blp =
+                    new android.widget.FrameLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT);
+            box.setPadding(0, 40, 0, 0);
+
+            final android.widget.TextView time = new android.widget.TextView(ctx);
+            time.setTextColor(0xFFFFFFFF);
+            time.setTextSize(56);
+            time.setGravity(android.view.Gravity.CENTER);
+            box.addView(time);
+
+            final android.widget.TextView date = new android.widget.TextView(ctx);
+            date.setTextColor(0xFFB0B0B0);
+            date.setTextSize(14);
+            date.setGravity(android.view.Gravity.CENTER);
+            box.addView(date);
+
+            final android.widget.TextView battery = new android.widget.TextView(ctx);
+            battery.setTextColor(0xFF80D8FF);
+            battery.setTextSize(14);
+            battery.setGravity(android.view.Gravity.CENTER);
+            box.addView(battery);
+
+            final android.widget.TextView hint = new android.widget.TextView(ctx);
+            hint.setText("上滑解锁");
+            hint.setTextColor(0xFF808080);
+            hint.setTextSize(11);
+            hint.setGravity(android.view.Gravity.CENTER);
+            android.widget.LinearLayout.LayoutParams hlp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            hlp.topMargin = 30;
+            box.addView(hint, hlp);
+
+            root.addView(box, blp);
+
+            final Runnable tick = new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        java.util.Date now = new java.util.Date();
+                        time.setText(new java.text.SimpleDateFormat("HH:mm",
+                                java.util.Locale.US).format(now));
+                        date.setText(new java.text.SimpleDateFormat("M月d日 EEEE",
+                                java.util.Locale.CHINA).format(now));
+                        int pct = 0;
+                        try {
+                            android.os.BatteryManager bm = (android.os.BatteryManager)
+                                    ctx.getSystemService(Context.BATTERY_SERVICE);
+                            pct = bm.getIntProperty(
+                                    android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                        } catch (Throwable ignored) {
+                        }
+                        battery.setText(pct + "%");
+                    } catch (Throwable ignored) {
+                    }
+                    if (sLockHandler != null) sLockHandler.postDelayed(this, 15000);
+                }
+            };
+            tick.run();
+
+            root.setOnTouchListener(new View.OnTouchListener() {
+                float y0 = -1;
+
+                @Override
+                public boolean onTouch(View v, android.view.MotionEvent e) {
+                    if (e.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                        y0 = e.getY();
+                    } else if (e.getAction() == android.view.MotionEvent.ACTION_UP) {
+                        if (y0 > 0 && y0 - e.getY() > 40) {
+                            hideAospLock(ctx);
+                        }
+                        y0 = -1;
+                    }
+                    return true;
+                }
+            });
+
+            android.view.WindowManager wm = (android.view.WindowManager)
+                    ctx.getSystemService(Context.WINDOW_SERVICE);
+            android.view.WindowManager.LayoutParams lp =
+                    new android.view.WindowManager.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            2004, // TYPE_KEYGUARD
+                            android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN
+                                    | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            android.graphics.PixelFormat.TRANSLUCENT);
+            lp.gravity = android.view.Gravity.TOP | android.view.Gravity.LEFT;
+            lp.setTitle("z8sbf_lock");
+            wm.addView(root, lp);
+            sLockView = root;
+            XposedBridge.log(TAG + ": aosp lock shown");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": aosp lock show failed: " + t);
+        }
+    }
+
+    static void hideAospLock(Context ctx) {
+        try {
+            if (sLockView == null) return;
+            android.view.WindowManager wm = (android.view.WindowManager)
+                    ctx.getSystemService(Context.WINDOW_SERVICE);
+            wm.removeView(sLockView);
+            sLockView = null;
+            XposedBridge.log(TAG + ": aosp lock dismissed");
+        } catch (Throwable t) {
+            sLockView = null;
+            XposedBridge.log(TAG + ": aosp lock dismiss failed: " + t);
         }
     }
     /* ---------------- 控制中心/通知布局调整 ---------------- */
@@ -2605,6 +2803,7 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
     private void hookLauncher(XC_LoadPackage.LoadPackageParam lp) {
+        hookXtcLockSuppress(lp);
         // 开机后守护: 桌面进程若被 SIGSTOP(状态 t) 或卡死, 直接杀掉重启
         try {
             final android.os.Handler wh =
@@ -4208,6 +4407,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                 installBackGesture(ctx);
                                 installGestureNav(ctx);
                                 installTopSwipeReceiver(ctx);
+                                installAospLock(ctx);
                                 final Context kgCtx = ctx;
                                 new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                                         new Runnable() {
