@@ -395,6 +395,55 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": " + tag + " account stub failed: " + t);
         }
     }
+    /** 阻止 XTC 自己的熄屏计时器(goToSleep delay), 交给 LineageOS 超时设置 */
+    private void hookXtcSleepTimers(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            int n = 0;
+            try {
+                Class<?> bhu = XposedHelpers.findClass("com.xtc.hppc.bhu", lp.classLoader);
+                for (final java.lang.reflect.Method m : bhu.getDeclaredMethods()) {
+                    if (!"a".equals(m.getName())) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 2 && pt[0] == android.content.Context.class
+                            && pt[1] == long.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(null);
+                                XposedBridge.log(TAG + ": blocked xtc goToSleep timer "
+                                        + param.args[1]);
+                            }
+                        });
+                        n++;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Class<?> bhg = XposedHelpers.findClass("com.xtc.hppc.bhg", lp.classLoader);
+                for (final java.lang.reflect.Method m : bhg.getDeclaredMethods()) {
+                    if (!"b".equals(m.getName())) continue;
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 2 && pt[0] == android.content.Context.class
+                            && pt[1] == int.class) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                param.setResult(null);
+                                XposedBridge.log(TAG + ": blocked xtc set timeout "
+                                        + param.args[1]);
+                            }
+                        });
+                        n++;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            XposedBridge.log(TAG + ": xtc sleep timer hooks x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": xtc sleep timer hook failed: " + t);
+        }
+    }
     /** 阻止 XTC 修改 screen_off_timeout (以 LineageOS/用户设置为准) */
     private static void hookXtcTimeoutWrites(XC_LoadPackage.LoadPackageParam lp) {
         try {
@@ -2885,6 +2934,7 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
     private void hookLauncher(XC_LoadPackage.LoadPackageParam lp) {
+        hookXtcSleepTimers(lp);
         hookXtcLockSuppress(lp);
         // 开机后守护: 桌面进程若被 SIGSTOP(状态 t) 或卡死, 直接杀掉重启
         try {
