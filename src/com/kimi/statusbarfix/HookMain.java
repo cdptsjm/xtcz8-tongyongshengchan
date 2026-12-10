@@ -437,6 +437,318 @@ public class HookMain implements IXposedHookLoadPackage {
             // 静默: 部分进程可能没有该类
         }
     }
+    /** 轮询状态栏根视图/面板, 面板可见时应用控制中心与通知布局 */
+    private void startPanelPoller(final Context ctx) {
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (sStatusBarRoot == null) {
+                        Object wmg = Class.forName("android.view.WindowManagerGlobal")
+                                .getMethod("getInstance").invoke(null);
+                        java.util.List<?> roots = (java.util.List<?>) wmg.getClass()
+                                .getMethod("getRootViews").invoke(wmg);
+                        if (roots != null) {
+                            for (Object vr : roots) {
+                                try {
+                                    View v = (View) vr.getClass().getMethod("getView").invoke(vr);
+                                    if (v != null && v.getClass().getName()
+                                            .contains("StatusBarWindowView")) {
+                                        sStatusBarRoot = (ViewGroup) v;
+                                        break;
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+                    }
+                    if (sStatusBarRoot != null && sNotificationPanel == null) {
+                        int pid2 = sStatusBarRoot.getContext().getResources()
+                                .getIdentifier("notification_panel", "id", "com.android.systemui");
+                        if (pid2 != 0) sNotificationPanel =
+                                sStatusBarRoot.findViewById(pid2);
+                    }
+                    View p = sNotificationPanel;
+                    if (p != null && p.getVisibility() == View.VISIBLE && p.getHeight() > 200) {
+                        long now = android.os.SystemClock.uptimeMillis();
+                        if (now - sLastCcApply > 600) {
+                            sLastCcApply = now;
+                        // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
+                            // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
+                            applyPanelOffset();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                h.postDelayed(this, 800);
+            }
+        }, 1200);
+    }
+    /** 控制中心开关: hook TileLayout 的单元格尺寸, 3 列 x 2 行, tile 74x100 */
+    private void hookTileLayout(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> tl = XposedHelpers.findClass(
+                    "com.android.systemui.qs.TileLayout", lp.classLoader);
+            final java.lang.reflect.Field fW = tl.getDeclaredField("mCellWidth");
+            final java.lang.reflect.Field fH = tl.getDeclaredField("mCellHeight");
+            fW.setAccessible(true);
+            fH.setAccessible(true);
+            XposedHelpers.findAndHookMethod(tl, "onMeasure", int.class, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!(param.thisObject instanceof ViewGroup)) return;
+                                ViewGroup vg = (ViewGroup) param.thisObject;
+                                final int tileW = 74;
+                                final int tileH = 100;
+                                final int gapX = 24;
+                                final int gapY = 0;
+                                fW.setInt(vg, tileW + gapX);
+                                fH.setInt(vg, tileH + gapY);
+                                for (int i = 0; i < vg.getChildCount(); i++) {
+                                    View ch = vg.getChildAt(i);
+                                    ch.measure(View.MeasureSpec.makeMeasureSpec(
+                                                    tileW, View.MeasureSpec.EXACTLY),
+                                            View.MeasureSpec.makeMeasureSpec(
+                                                    tileH, View.MeasureSpec.EXACTLY));
+                                }
+                                int rows = 2;
+                                int h = rows * tileH + (rows - 1) * gapY + 20;
+                                XposedHelpers.callMethod(vg, "setMeasuredDimension",
+                                        vg.getMeasuredWidth(), h);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedHelpers.findAndHookMethod(tl, "onLayout",
+                    boolean.class, int.class, int.class, int.class, int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!(param.thisObject instanceof ViewGroup)) return;
+                                ViewGroup vg = (ViewGroup) param.thisObject;
+                                final int tileW = 74;
+                                final int tileH = 100;
+                                final int gapX = 24;
+                                final int gapY = 0;
+                                final int left0 = 25;
+                                final int top0 = 0;
+                                int cols = 3;
+                                for (int i = 0; i < vg.getChildCount(); i++) {
+                                    View ch = vg.getChildAt(i);
+                                    int col = i % cols;
+                                    int row = i / cols;
+                                    int l = left0 + col * (tileW + gapX);
+                                    int tp = top0 + row * (tileH + gapY);
+                                    ch.layout(l, tp, l + tileW, tp + tileH);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });            XposedBridge.log(TAG + ": TileLayout.onMeasure hooked (74x100)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook TileLayout failed: " + t);
+        }
+    }
+    /** 控制中心整体下移: 亮度条与状态栏行不再重叠 */
+    static void applyPanelOffset() {
+        final View panel = sNotificationPanel != null ? sNotificationPanel : sStatusBarRoot;
+        if (panel == null) return;
+        try {
+            int bsId = panel.getContext().getResources()
+                    .getIdentifier("brightness_slider", "id", "com.android.systemui");
+            if (bsId != 0) {
+                View bs = panel.findViewById(bsId);
+                if (bs != null && bs.getParent() instanceof View) {
+                    View row = (View) bs.getParent();
+                    ViewGroup.LayoutParams lp = row.getLayoutParams();
+                    if (lp instanceof ViewGroup.MarginLayoutParams) {
+                        ((ViewGroup.MarginLayoutParams) lp).topMargin = 50;
+                        row.setLayoutParams(lp);
+                    }
+                }
+            }
+            int qqId = panel.getContext().getResources()
+                    .getIdentifier("quick_qs_panel", "id", "com.android.systemui");
+            if (qqId != 0) {
+                View qq = panel.findViewById(qqId);
+                if (qq != null && qq.getVisibility() != View.GONE) {
+                    qq.setVisibility(View.GONE);
+                }
+            }
+            View pager = findViewPager(panel);
+            if (pager != null) {
+                ViewGroup.LayoutParams lp = pager.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) lp).topMargin = 50;
+                    pager.setLayoutParams(lp);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static View findViewPager(View v) {
+        if (v.getClass().getName().contains("ViewPager")) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View r = findViewPager(g.getChildAt(i));
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+    /* ---------------- 控制中心/通知布局调整 ---------------- */
+
+    private static boolean sQqLayoutHooked = false;
+    private static long sLastCcApply = 0;
+
+    /** 控制中心开关: 3 列 x 2 行, 74x100px */
+    static void applyControlCenterTiles() {
+        XposedBridge.log(TAG + ": cc apply start panel=" + (sNotificationPanel != null));
+        final View panel = sNotificationPanel != null ? sNotificationPanel : sStatusBarRoot;
+        if (panel == null) return;
+        try {
+            int pageId = panel.getContext().getResources()
+                    .getIdentifier("tile_page", "id", "com.android.systemui");
+            if (pageId == 0) return;
+            XposedBridge.log(TAG + ": cc no tile_page id");
+            final View page = panel.findViewById(pageId);
+            if (!(page instanceof ViewGroup)) return;
+            final ViewGroup g = (ViewGroup) page;
+            if (!sQqLayoutHooked) {
+                sQqLayoutHooked = true;
+                g.getViewTreeObserver().addOnGlobalLayoutListener(
+                        new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                            @Override
+                            public void onGlobalLayout() {
+                                layoutTiles(g);
+            XposedBridge.log(TAG + ": cc tiles applied");
+                            }
+                        });
+            }
+            layoutTiles(g);
+            XposedBridge.log(TAG + ": cc tiles applied");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": cc tiles failed: " + t);
+        }
+    }
+
+    private static void layoutTiles(ViewGroup g) {
+        try {
+            final int tileW = 74;
+            final int tileH = 100;
+            final int cols = 3;
+            final int gapX = 24;
+            final int gapY = 20;
+            final int startX = 24;
+            final int startY = 80;
+            final java.util.List<View> tiles = new java.util.ArrayList<>();
+            collectTiles(g, tiles);
+            for (int idx = 0; idx < tiles.size(); idx++) {
+                View ch = tiles.get(idx);
+                if (!(ch instanceof ViewGroup)) continue;
+                ViewGroup tv = (ViewGroup) ch;
+                if (tv.getWidth() != tileW || tv.getHeight() != tileH) {
+                    tv.measure(View.MeasureSpec.makeMeasureSpec(tileW, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(tileH, View.MeasureSpec.EXACTLY));
+                    tv.layout(tv.getLeft(), tv.getTop(), tv.getLeft() + tileW, tv.getTop() + tileH);
+                }
+                int col = idx % cols;
+                int row = idx / cols;
+                int wantX = startX + col * (tileW + gapX);
+                int wantY = startY + row * (tileH + gapY);
+                int[] loc = new int[2];
+                tv.getLocationOnScreen(loc);
+                tv.setTranslationX(tv.getTranslationX() + (wantX - loc[0]));
+                tv.setTranslationY(tv.getTranslationY() + (wantY - loc[1]));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void collectTiles(ViewGroup g, java.util.List<View> out) {
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View ch = g.getChildAt(i);
+            if (ch.getClass().getName().contains("QSTileView")) {
+                out.add(ch);
+            } else if (ch instanceof ViewGroup) {
+                collectTiles((ViewGroup) ch, out);
+            }
+        }
+    }
+
+    /** 递归压缩通知动作按钮高度到 36px */
+    private static void tuneActionButtons(ViewGroup g, int depth) {
+        if (depth > 10) return;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View ch = g.getChildAt(i);
+            String name = "";
+            try {
+                name = ch.getResources().getResourceEntryName(ch.getId());
+            } catch (Throwable ignored) {
+            }
+            if (name.startsWith("action") || "actions".equals(name)) {
+                ViewGroup.LayoutParams lp = ch.getLayoutParams();
+                if (lp != null && lp.height > 36) {
+                    lp.height = 36;
+                    ch.setLayoutParams(lp);
+                }
+                if (ch instanceof ViewGroup) {
+                    ch.measure(View.MeasureSpec.makeMeasureSpec(
+                                    ch.getWidth() > 0 ? ch.getWidth() : 100,
+                                    View.MeasureSpec.AT_MOST),
+                            View.MeasureSpec.makeMeasureSpec(36, View.MeasureSpec.EXACTLY));
+                }
+            }
+            if (ch instanceof ViewGroup) tuneActionButtons((ViewGroup) ch, depth + 1);
+        }
+        g.requestLayout();
+    }
+
+    /** 通知行: 左右边距 0, 行间距 0, 动作按钮压缩到 36px, 背景保持原生 */
+    static void applyNotificationTweaks() {
+        final View panel = sNotificationPanel != null ? sNotificationPanel : sStatusBarRoot;
+        if (panel == null) return;
+        try {
+            int scrollerId = panel.getContext().getResources()
+                    .getIdentifier("notification_stack_scroller", "id", "com.android.systemui");
+            if (scrollerId == 0) return;
+            View scroller = panel.findViewById(scrollerId);
+            if (scroller instanceof ViewGroup) {
+                tuneNotificationChildren((ViewGroup) scroller, 0);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void tuneNotificationChildren(ViewGroup g, int depth) {
+        if (depth > 6) return;
+        for (int i = 0; i < g.getChildCount(); i++) {
+            View ch = g.getChildAt(i);
+            String cn = ch.getClass().getName();
+            if (cn.contains("ExpandableNotificationRow")) {
+                if ("z8sbf_tuned".equals(ch.getTag())) continue;
+                ViewGroup.LayoutParams lp = ch.getLayoutParams();
+                if (lp instanceof ViewGroup.MarginLayoutParams) {
+                    ((ViewGroup.MarginLayoutParams) lp).leftMargin = 0;
+                    ((ViewGroup.MarginLayoutParams) lp).rightMargin = 0;
+                    ch.setLayoutParams(lp);
+                }
+                // 行内动作按钮压到 36px（递归找 action0）
+                try {
+                    tuneActionButtons((ViewGroup) ch, 0);
+                    ch.setTag("z8sbf_tuned");
+                } catch (Throwable ignored) {
+                }
+            }
+            if (ch instanceof ViewGroup) tuneNotificationChildren((ViewGroup) ch, depth + 1);
+        }
+    }
     /** 屏幕高度(px), 取系统 Resources, 兜底 360 */
     private static int screenHeight() {
         try {
@@ -3548,6 +3860,7 @@ public class HookMain implements IXposedHookLoadPackage {
     /* ---------------- SystemUI 侧 ---------------- */
 
     private void hookSystemUI(XC_LoadPackage.LoadPackageParam lp) {
+        hookTileLayout(lp);
         // 0. 面板展开入口: 展开期间暂停"隐藏态强制 0 高度", 否则展开动画会被卡住
         try {
             Class<?> cq = XposedHelpers.findClass(
@@ -3591,6 +3904,7 @@ public class HookMain implements IXposedHookLoadPackage {
                                 installBackGesture(ctx);
                                 installGestureNav(ctx);
                                 installTopSwipeReceiver(ctx);
+                                startPanelPoller(ctx);
                                 hookNavigationBarView(lp);
                                 applyNavMode();
                             } catch (Throwable t) {
@@ -5089,6 +5403,51 @@ public class HookMain implements IXposedHookLoadPackage {
             int panelId = vg.getContext().getResources()
                     .getIdentifier("notification_panel", "id", "com.android.systemui");
             if (panelId != 0) sNotificationPanel = vg.findViewById(panelId);
+            final ViewGroup sbRoot = vg;
+            sbRoot.getViewTreeObserver().addOnGlobalLayoutListener(
+                    new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                        @Override
+                        public void onGlobalLayout() {
+                            try {
+                                if (sNotificationPanel == null) {
+                                    int pid2 = sbRoot.getContext().getResources()
+                                            .getIdentifier("notification_panel", "id", "com.android.systemui");
+                                    if (pid2 != 0) sNotificationPanel = sbRoot.findViewById(pid2);
+                                }
+                                View p = sNotificationPanel;
+                                if (p == null || p.getVisibility() != View.VISIBLE) return;
+                                if (p.getHeight() < 200) return;
+                                long now = android.os.SystemClock.uptimeMillis();
+                                if (now - sLastCcApply < 600) return;
+                                sLastCcApply = now;
+                        // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
+                                // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
+                            applyPanelOffset();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": inject panel=" + (sNotificationPanel != null) + " id=" + panelId);
+            if (sNotificationPanel != null) {
+                sNotificationPanel.getViewTreeObserver().addOnGlobalLayoutListener(
+                        new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                            @Override
+                            public void onGlobalLayout() {
+                                try {
+                                    View p = sNotificationPanel;
+                                    if (p == null || p.getVisibility() != View.VISIBLE) return;
+                                    if (p.getHeight() < 200) return;
+                                    long now = android.os.SystemClock.uptimeMillis();
+                                    if (now - sLastCcApply < 600) return;
+                                    sLastCcApply = now;
+                        // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
+                                    // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
+                            applyPanelOffset();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        });
+            }
             sQsDetailItemLayout = vg.getContext().getResources()
                     .getIdentifier("qs_detail_item", "layout", "com.android.systemui");
         } catch (Throwable ignored) {
@@ -5594,6 +5953,16 @@ public class HookMain implements IXposedHookLoadPackage {
             refreshHandle();
             // 压缩组件上下间距, 让原始尺寸的内容也能完整显示
             applyGapCompression(true);
+            final View ccPanel = sNotificationPanel != null ? sNotificationPanel : sStatusBarRoot;
+            if (ccPanel != null) {
+                ccPanel.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
+                        // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
+                    }
+                }, 250);
+            }
         }
 
         void onPanelClosed() {

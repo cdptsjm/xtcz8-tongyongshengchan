@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kimi.statusbarfix"
-    android:versionCode="43"
-    android:versionName="3.4.25">
+    android:versionCode="49"
+    android:versionName="3.4.31">
 
     <uses-sdk
         android:minSdkVersion="27"
@@ -13,7 +13,7 @@
     <uses-permission android:name="android.permission.WRITE_CONTACTS" />
 
     <application
-        android:label="Z8状态栏修复"
+        android:label="z8综合修复"
         android:hasCode="true">
         <meta-data
             android:name="xposedmodule"
@@ -27,7 +27,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:label="Z8状态栏修复"
+            android:label="z8综合修复"
             android:theme="@android:style/Theme.Material.NoActionBar"
             android:exported="true">
             <intent-filter>
