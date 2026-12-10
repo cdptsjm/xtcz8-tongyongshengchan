@@ -219,6 +219,7 @@ public class HookMain implements IXposedHookLoadPackage {
         hookSwipeDismiss(lp);
         hookAllAppsBack(lp);
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
+        try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
         // 目标包专属逻辑
         if ("android".equals(lp.packageName)) {
             hookSystemServer(lp);
@@ -388,6 +389,29 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": " + tag + " account stub failed: " + t);
         }
     }
+    /** 全局拦截 KeyguardLock.disableKeyguard(), 观察 AOSP 锁屏是否出现 */
+    private static void hookDisableKeyguardGlobal(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> kl = XposedHelpers.findClass(
+                    "android.app.KeyguardManager$KeyguardLock", lp.classLoader);
+            int n = 0;
+            for (final java.lang.reflect.Method m : kl.getDeclaredMethods()) {
+                if (!"disableKeyguard".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        param.setResult(null);
+                        XposedBridge.log(TAG + ": disableKeyguard blocked");
+                    }
+                });
+                n++;
+            }
+            if (n > 0) XposedBridge.log(TAG + ": keyguard disable hook x" + n);
+            else XposedBridge.log(TAG + ": keyguard class found but no disableKeyguard method");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": keyguard hook failed: " + t);
+        }
+    }
     /** 系统无 shortcut 服务: 返回空 ShortcutManager 桩, 避免 getSystemService 为 null 崩溃 */
     private static void hookShortcutStub(XC_LoadPackage.LoadPackageParam lp) {
         try {
@@ -477,6 +501,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
                             // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
                             applyPanelOffset();
+                            if (sStatusBarRoot != null) startKeyguardServiceIfNeeded(sStatusBarRoot.getContext());
                         }
                     }
                 } catch (Throwable ignored) {
@@ -553,6 +578,22 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": hook TileLayout failed: " + t);
         }
     }
+    private static boolean sKgStarted = false;
+
+    /** 由 SystemUI 自身启动 KeyguardService, 触发其 onCreate */
+    static void startKeyguardServiceIfNeeded(Context ctx) {
+        if (sKgStarted) return;
+        sKgStarted = true;
+        try {
+            android.content.Intent i = new android.content.Intent();
+            i.setClassName("com.android.systemui",
+                    "com.android.systemui.keyguard.KeyguardService");
+            ctx.startService(i);
+            XposedBridge.log(TAG + ": KeyguardService start requested");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": KeyguardService start failed: " + t);
+        }
+    }
     /** 控制中心整体下移: 亮度条与状态栏行不再重叠 */
     static void applyPanelOffset() {
         final View panel = sNotificationPanel != null ? sNotificationPanel : sStatusBarRoot;
@@ -601,6 +642,202 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         }
         return null;
+    }
+    /** 实验: 在 SystemUIApplication.startServicesIfNeeded 之前把 KeyguardViewMediator 加进 SERVICES 数组 */
+    private static void injectKeyguardComponent(XC_LoadPackage.LoadPackageParam lp, final Context ctx) {
+        try {
+            final Class<?> appCls = XposedHelpers.findClass(
+                    "com.android.systemui.SystemUIApplication", lp.classLoader);
+            final Class<?> kvmCls = XposedHelpers.findClass(
+                    "com.android.systemui.keyguard.KeyguardViewMediator", lp.classLoader);
+            XposedHelpers.findAndHookMethod(appCls, "startServicesIfNeeded", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (ctx.getContentResolver() != null
+                                && android.provider.Settings.Global.getInt(
+                                        ctx.getContentResolver(), "z8sbf_keyguard_probe", 0) != 1) {
+                            return;
+                        }
+                        java.lang.reflect.Field f = appCls.getDeclaredField("SERVICES");
+                        f.setAccessible(true);
+                        Class<?>[] old = (Class<?>[]) f.get(param.thisObject);
+                        if (old == null) return;
+                        for (Class<?> c0 : old) if (c0 == kvmCls) return;
+                        Class<?>[] arr = new Class<?>[old.length + 1];
+                        System.arraycopy(old, 0, arr, 0, old.length);
+                        arr[old.length] = kvmCls;
+                        f.set(param.thisObject, arr);
+                        // mServices 数组也要同步扩容, 否则 startServicesIfNeeded 越界
+                        java.lang.reflect.Field fm = appCls.getDeclaredField("mServices");
+                        fm.setAccessible(true);
+                        Object ms = fm.get(param.thisObject);
+                        int mlen = java.lang.reflect.Array.getLength(ms);
+                        Object ms2 = java.lang.reflect.Array.newInstance(
+                                ms.getClass().getComponentType(), mlen + 1);
+                        System.arraycopy(ms, 0, ms2, 0, mlen);
+                        fm.set(param.thisObject, ms2);
+                        XposedBridge.log(TAG + ": KeyguardViewMediator injected (SERVICES+1, mServices " + mlen + "->" + (mlen + 1) + ")");
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + ": inject keyguard component failed: " + t);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": startServicesIfNeeded hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook startServicesIfNeeded failed: " + t);
+        }
+    }
+    /** 兼容: ROM 无 lineageos ProfileManager, 避免 KeyguardViewMediator.isProfileDisablingKeyguard NPE */
+    private void hookKeyguardMediatorFixes(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> kvm = XposedHelpers.findClass(
+                    "com.android.systemui.keyguard.KeyguardViewMediator", lp.classLoader);
+            int n = 0;
+            for (final java.lang.reflect.Method m : kvm.getDeclaredMethods()) {
+                String mn = m.getName();
+                if ("isProfileDisablingKeyguard".equals(mn)) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(Boolean.FALSE);
+                        }
+                    });
+                    n++;
+                } else if ("isInputRestricted".equals(mn)) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            param.setResult(Boolean.FALSE);
+                        }
+                    });
+                    n++;
+                }
+            }
+            XposedBridge.log(TAG + ": keyguard mediator profile fixes x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": keyguard mediator fix failed: " + t);
+        }
+    }
+    private static Object sKgMediator;
+
+    /** 实验: 手动创建并启动 SystemUI KeyguardViewMediator, 再触发显示 */
+    private static void startKeyguardMediator(XC_LoadPackage.LoadPackageParam lp, final Context ctx) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Class<?> kvm = XposedHelpers.findClass(
+                            "com.android.systemui.keyguard.KeyguardViewMediator",
+                            ctx.getClassLoader());
+                    Object med = kvm.newInstance();
+                    sKgMediator = med;
+                    XposedHelpers.callMethod(med, "start");
+                    XposedBridge.log(TAG + ": KeyguardViewMediator created+started");
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + ": mediator create failed: " + t);
+                    return;
+                }
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                Object med = sKgMediator;
+                                if (med == null) return;
+                                try {
+                                    XposedHelpers.callMethod(med, "onSystemReady");
+                                    XposedBridge.log(TAG + ": mediator onSystemReady ok");
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + ": mediator onSystemReady failed: " + t);
+                                }
+                                try {
+                                    XposedHelpers.callMethod(med, "handleShow", (Object) null);
+                                    XposedBridge.log(TAG + ": mediator handleShow called");
+                                } catch (Throwable t) {
+                                    XposedBridge.log(TAG + ": mediator handleShow failed: " + t);
+                                }
+                            }
+                        }, 2500);
+            }
+        }, 2500);
+    }
+    /** 实验: 主动启动/驱动 SystemUI KeyguardService, 看 AOSP 锁屏能否显示 */
+    private void hookKeyguardService(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> ks = XposedHelpers.findClass(
+                    "com.android.systemui.keyguard.KeyguardService", lp.classLoader);
+            XposedHelpers.findAndHookMethod(ks, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object svc = param.thisObject;
+                        Object med = null;
+                        for (java.lang.reflect.Field f : svc.getClass().getDeclaredFields()) {
+                            if (f.getType().getName().contains("KeyguardViewMediator")) {
+                                f.setAccessible(true);
+                                med = f.get(svc);
+                                break;
+                            }
+                        }
+                        if (med == null) {
+                            try {
+                                java.lang.reflect.Field fm = svc.getClass().getDeclaredField("mKeyguardViewMediator");
+                                fm.setAccessible(true);
+                                fm.set(svc, sKgMediator);
+                                med = sKgMediator;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        XposedBridge.log(TAG + ": KeyguardService.onCreate med=" + med);
+                        if (med == null) return;
+                        final Object svc2 = svc;
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        Object binder = null;
+                                        try {
+                                            java.lang.reflect.Field fb =
+                                                    svc2.getClass().getDeclaredField("mBinder");
+                                            fb.setAccessible(true);
+                                            binder = fb.get(svc2);
+                                        } catch (Throwable t) {
+                                            XposedBridge.log(TAG + ": binder field failed: " + t);
+                                        }
+                                        if (binder == null) return;
+                                        try {
+                                            XposedHelpers.callMethod(binder, "onSystemReady");
+                                            XposedBridge.log(TAG + ": binder onSystemReady ok");
+                                        } catch (Throwable t) {
+                                            XposedBridge.log(TAG + ": binder onSystemReady failed: " + t);
+                                        }
+                                        try {
+                                            Object med3 = null;
+                                            for (java.lang.reflect.Field f3 : svc2.getClass().getDeclaredFields()) {
+                                                if (f3.getType().getName().contains("KeyguardViewMediator")) {
+                                                    f3.setAccessible(true);
+                                                    med3 = f3.get(svc2);
+                                                    break;
+                                                }
+                                            }
+                                            if (med3 != null) {
+                                                XposedHelpers.callMethod(med3, "handleShow", new android.os.Bundle());
+                                                XposedBridge.log(TAG + ": mediator handleShow ok");
+                                            }
+                                        } catch (Throwable t) {
+                                            XposedBridge.log(TAG + ": mediator handleShow failed: " + t);
+                                        }
+                                    }
+                                }, 1500);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + ": keyguard mediator capture failed: " + t);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": KeyguardService.onCreated hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": keyguard service hook failed: " + t);
+        }
     }
     /* ---------------- 控制中心/通知布局调整 ---------------- */
 
@@ -1428,6 +1665,71 @@ public class HookMain implements IXposedHookLoadPackage {
                 nw++;
             }
             XposedBridge.log(TAG + ": xtc wallpaper block x" + nw);
+            // 拦截 bindWallpaperComponentLocked: 把 XTC 动态壁纸换成原生 ImageWallpaper
+            try {
+                int nb = 0;
+                for (final java.lang.reflect.Method m : wms.getDeclaredMethods()) {
+                    if (!"bindWallpaperComponentLocked".equals(m.getName())) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object cn = param.args.length > 0 ? param.args[0] : null;
+                                if (cn == null) return;
+                                String cs = cn.toString();
+                                if (cs.contains("com.xtc")) {
+                                    param.args[0] = new android.content.ComponentName(
+                                            "com.android.systemui",
+                                            "com.android.systemui.ImageWallpaper");
+                                    XposedBridge.log(TAG + ": bind wallpaper xtc -> native (" + cs + ")");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    nb++;
+                }
+                XposedBridge.log(TAG + ": bindWallpaper hooks x" + nb);
+            } catch (Throwable ignored) {
+            }
+            // 开机/系统就绪后把被 XTC 接管的壁纸组件强制改回原生 ImageWallpaper
+            try {
+                final java.lang.reflect.Method[] ready = new java.lang.reflect.Method[2];
+                for (java.lang.reflect.Method mm : wms.getDeclaredMethods()) {
+                    String mn = mm.getName();
+                    if ("systemReady".equals(mn) && mm.getParameterTypes().length == 0) ready[0] = mm;
+                    if ("systemRunning".equals(mn) && mm.getParameterTypes().length == 0) ready[1] = mm;
+                }
+                for (final java.lang.reflect.Method mm : ready) {
+                    if (mm == null) continue;
+                    XposedBridge.hookMethod(mm, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            final Object svc = param.thisObject;
+                            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                    new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            try {
+                                                Object cur = XposedHelpers.getObjectField(svc, "mWallpaperComponent");
+                                                String cs = cur == null ? "" : cur.toString();
+                                                if (cs.contains("com.xtc")) {
+                                                    XposedHelpers.callMethod(svc, "setWallpaperComponent",
+                                                            new android.content.ComponentName(
+                                                                    "com.android.systemui",
+                                                                    "com.android.systemui.ImageWallpaper"));
+                                                    XposedBridge.log(TAG + ": wallpaper forced to native (was " + cs + ")");
+                                                }
+                                            } catch (Throwable t) {
+                                                XposedBridge.log(TAG + ": force native wallpaper failed: " + t);
+                                            }
+                                        }
+                                    }, 3000);
+                        }
+                    });
+                }
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": wallpaper block failed: " + t);
         }
@@ -3860,6 +4162,8 @@ public class HookMain implements IXposedHookLoadPackage {
     /* ---------------- SystemUI 侧 ---------------- */
 
     private void hookSystemUI(XC_LoadPackage.LoadPackageParam lp) {
+        hookKeyguardMediatorFixes(lp);
+        hookKeyguardService(lp);
         hookTileLayout(lp);
         // 0. 面板展开入口: 展开期间暂停"隐藏态强制 0 高度", 否则展开动画会被卡住
         try {
@@ -3904,8 +4208,17 @@ public class HookMain implements IXposedHookLoadPackage {
                                 installBackGesture(ctx);
                                 installGestureNav(ctx);
                                 installTopSwipeReceiver(ctx);
+                                final Context kgCtx = ctx;
+                                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                        new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                startKeyguardServiceIfNeeded(kgCtx);
+                                            }
+                                        }, 3000);
                                 startPanelPoller(ctx);
                                 hookNavigationBarView(lp);
+                                injectKeyguardComponent(lp, ctx);
                                 applyNavMode();
                             } catch (Throwable t) {
                                 XposedBridge.log(TAG + ": clear policy_control failed: " + t);
@@ -5423,6 +5736,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
                                 // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
                             applyPanelOffset();
+                            if (sStatusBarRoot != null) startKeyguardServiceIfNeeded(sStatusBarRoot.getContext());
                             } catch (Throwable ignored) {
                             }
                         }
@@ -5443,6 +5757,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         // applyControlCenterTiles(); // 暂缓: 第一版重叠, 待改 TileLayout 方案
                                     // applyNotificationTweaks(); // 已撤回: 通知行调整会与原生布局冲突
                             applyPanelOffset();
+                            if (sStatusBarRoot != null) startKeyguardServiceIfNeeded(sStatusBarRoot.getContext());
                                 } catch (Throwable ignored) {
                                 }
                             }
