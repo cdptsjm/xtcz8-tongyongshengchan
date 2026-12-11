@@ -235,6 +235,7 @@ public class HookMain implements IXposedHookLoadPackage {
             hookLauncher(lp);
         } else if ("com.android.settings".equals(lp.packageName)) {
             hookSettings(lp);
+            hookSettingsDialogs(lp);
         } else if ("com.microsoft.rdc.android".equals(lp.packageName)) {
             XposedBridge.log(TAG + ": rdp branch entered");
             hookAccountStub(lp, "rdp");        } else if ("com.google.android.apps.fitness".equals(lp.packageName)) {
@@ -258,6 +259,8 @@ public class HookMain implements IXposedHookLoadPackage {
             }        } else if ("com.deepseek.chat".equals(lp.packageName)) {
             hookDeepSeek(lp);
         } else if ("com.android.packageinstaller".equals(lp.packageName)) {
+        } else if ("org.lineageos.lineagesettings".equals(lp.packageName)) {
+            hookSettingsDialogs(lp);
             hookPackageInstaller(lp);
         } else if ("com.google.android.deskclock".equals(lp.packageName)) {
             hookDeskClock(lp);
@@ -4141,6 +4144,59 @@ public class HookMain implements IXposedHookLoadPackage {
      * 构造函数抛 "Part not found", 导致整页 inflate 失败、Settings 崩溃。
      * 这里在 PreferenceInflater.createItem 上兜底: 构造失败就放一个隐藏的空 Preference。
      */
+    /** 把对话框内大面积背景改为深色 */
+    private static void darkenDialog(android.view.View v, int depth) {
+        if (v == null || depth > 4) return;
+        try {
+            int area = v.getWidth() * v.getHeight();
+            if (v.getBackground() != null && area > 320 * 360 / 4) {
+                v.setBackgroundColor(0xFF303030);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                darkenDialog(g.getChildAt(i), depth + 1);
+            }
+        }
+    }
+    /** 修复 Settings 弹窗白底白字: 对话框窗口背景改为深色 */
+    private void hookSettingsDialogs(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> dlg = XposedHelpers.findClass("android.app.Dialog", lp.classLoader);
+            XposedHelpers.findAndHookMethod(dlg, "show", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        android.app.Dialog d = (android.app.Dialog) param.thisObject;
+                        android.view.Window w = d.getWindow();
+                        if (w == null) return;
+                        String pkg = d.getContext().getPackageName();
+                        if (pkg == null) return;
+                        if (pkg.startsWith("com.android.settings")
+                                || pkg.startsWith("org.lineageos.lineagesettings")) {
+                            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF303030));
+                            final android.view.View dv = w.getDecorView();
+                            if (dv != null) {
+                                dv.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        darkenDialog(dv, 0);
+                                    }
+                                }, 150);
+                            }
+                            XposedBridge.log(TAG + ": settings dialog bg dark");
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": settings dialog hook installed (" + lp.packageName + ")");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": settings dialog hook failed: " + t);
+        }
+    }
     private void hookSettings(XC_LoadPackage.LoadPackageParam lp) {
         try {
             Class<?> inflater = XposedHelpers.findClass(
