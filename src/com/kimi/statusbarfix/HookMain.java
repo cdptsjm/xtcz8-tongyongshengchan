@@ -4144,6 +4144,31 @@ public class HookMain implements IXposedHookLoadPackage {
      * 构造函数抛 "Part not found", 导致整页 inflate 失败、Settings 崩溃。
      * 这里在 PreferenceInflater.createItem 上兜底: 构造失败就放一个隐藏的空 Preference。
      */
+    /** 增大对话框底部按钮高度与字号 */
+    private static void enlargeDialogButtons(android.view.View v, int depth) {
+        if (v == null || depth > 10) return;
+        try {
+            String cn = v.getClass().getName();
+            if (v instanceof android.widget.Button || cn.endsWith("Button")) {
+                android.view.ViewGroup.LayoutParams lp = v.getLayoutParams();
+                if (lp != null && lp.height < 64) {
+                    lp.height = 64;
+                    v.setLayoutParams(lp);
+                }
+                if (v instanceof android.widget.TextView) {
+                    ((android.widget.TextView) v).setTextSize(16);
+                }
+                v.setPadding(8, 8, 8, 8);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                enlargeDialogButtons(g.getChildAt(i), depth + 1);
+            }
+        }
+    }
     /** 把对话框内文字/单选圆圈改为黑色 */
     private static void blackenDialog(android.view.View v, int depth) {
         if (v == null || depth > 10) return;
@@ -4189,6 +4214,15 @@ public class HookMain implements IXposedHookLoadPackage {
                                     @Override
                                     public void run() {
                                         blackenDialog(dv, 0);
+                                        enlargeDialogButtons(dv, 0);
+                                        try {
+                                            android.view.WindowManager.LayoutParams lp2 = w.getAttributes();
+                                            lp2.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+                                            lp2.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+                                            lp2.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+                                            w.setAttributes(lp2);
+                                        } catch (Throwable ignored) {
+                                        }
                                     }
                                 }, 150);
                             }
