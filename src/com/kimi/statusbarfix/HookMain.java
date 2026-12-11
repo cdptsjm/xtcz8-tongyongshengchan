@@ -4181,6 +4181,9 @@ public class HookMain implements IXposedHookLoadPackage {
                                 || pkg.startsWith("org.lineageos.lineagesettings")) {
                             w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF303030));
                             final android.view.View dv = w.getDecorView();
+                            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xB0000000));
+                            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                            w.setDimAmount(0.75f);
                             if (dv != null) {
                                 dv.postDelayed(new Runnable() {
                                     @Override
