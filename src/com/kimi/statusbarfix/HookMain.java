@@ -4144,20 +4144,23 @@ public class HookMain implements IXposedHookLoadPackage {
      * 构造函数抛 "Part not found", 导致整页 inflate 失败、Settings 崩溃。
      * 这里在 PreferenceInflater.createItem 上兜底: 构造失败就放一个隐藏的空 Preference。
      */
-    /** 把对话框内大面积背景改为深色 */
-    private static void darkenDialog(android.view.View v, int depth) {
-        if (v == null || depth > 4) return;
+    /** 把对话框内文字/单选圆圈改为黑色 */
+    private static void blackenDialog(android.view.View v, int depth) {
+        if (v == null || depth > 10) return;
         try {
-            int area = v.getWidth() * v.getHeight();
-            if (v.getBackground() != null && area > 320 * 360 / 4) {
-                v.setBackgroundColor(0xFF303030);
+            if (v instanceof android.widget.TextView) {
+                ((android.widget.TextView) v).setTextColor(0xFF000000);
+            }
+            if (v instanceof android.widget.CompoundButton) {
+                ((android.widget.CompoundButton) v).setButtonTintList(
+                        android.content.res.ColorStateList.valueOf(0xFF000000));
             }
         } catch (Throwable ignored) {
         }
         if (v instanceof android.view.ViewGroup) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
             for (int i = 0; i < g.getChildCount(); i++) {
-                darkenDialog(g.getChildAt(i), depth + 1);
+                blackenDialog(g.getChildAt(i), depth + 1);
             }
         }
     }
@@ -4182,11 +4185,11 @@ public class HookMain implements IXposedHookLoadPackage {
                                 dv.postDelayed(new Runnable() {
                                     @Override
                                     public void run() {
-                                        darkenDialog(dv, 0);
+                                        blackenDialog(dv, 0);
                                     }
                                 }, 150);
                             }
-                            XposedBridge.log(TAG + ": settings dialog bg dark");
+                            XposedBridge.log(TAG + ": settings dialog text black");
                         }
                     } catch (Throwable ignored) {
                     }
