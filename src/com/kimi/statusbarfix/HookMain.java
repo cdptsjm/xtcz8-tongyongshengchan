@@ -1129,6 +1129,7 @@ public class HookMain implements IXposedHookLoadPackage {
 
                 @Override
                 public boolean onTouch(View v, android.view.MotionEvent e) {
+                    XposedBridge.log(TAG + ": lockTouch a=" + e.getAction() + " y=" + e.getY());
                     int act = e.getAction();
                     if (act == android.view.MotionEvent.ACTION_DOWN) {
                         y0 = e.getY();
@@ -1168,7 +1169,7 @@ public class HookMain implements IXposedHookLoadPackage {
                     new android.view.WindowManager.LayoutParams(
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                            2004,
+                            2010,
                             android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN
                                     | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                             android.graphics.PixelFormat.TRANSLUCENT);
