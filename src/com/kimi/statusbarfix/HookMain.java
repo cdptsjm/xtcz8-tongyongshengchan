@@ -220,9 +220,13 @@ public class HookMain implements IXposedHookLoadPackage {
         hookSwipeDismiss(lp);
         hookAllAppsBack(lp);
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
-        try { hookGlobalDialogFit(lp); } catch (Throwable ignored) { }
-        try { hookGlobalSubWindowFit(lp); } catch (Throwable ignored) { }
-        try { hookGlobalOverlayFit(lp); } catch (Throwable ignored) { }
+        try {
+            if (fitApp(lp.packageName)) {
+                hookGlobalDialogFit(lp);
+                hookGlobalSubWindowFit(lp);
+                hookGlobalOverlayFit(lp);
+            }
+        } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
         try {
             if (lp.packageName != null && lp.packageName.startsWith("com.xtc")) {
@@ -4253,7 +4257,7 @@ public class HookMain implements IXposedHookLoadPackage {
     }
     /** 全局: 应用内子窗口(dialog 型 ty=2)超屏时限宽/限高+滚动 */
 
-    /** 全局: 让超大对话框适配 320x360 屏幕(限宽/限高+内部滚动) */
+    /** 单应用: 超大对话框适配 320x360 屏幕(限宽/限高+内部滚动) */
     private void hookGlobalDialogFit(XC_LoadPackage.LoadPackageParam lp) {
         try {
             Class<?> dlg = XposedHelpers.findClass("android.app.Dialog", lp.classLoader);
@@ -4267,7 +4271,13 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
-    /** 全局: 应用内 addContentView 自定义浮层超屏时限高+滚动 */
+    /** 小屏弹窗适配只对指定应用生效 */
+    private static final String FIT_PKG_PREFIX = "com.taobao.";
+
+    private static boolean fitApp(String pkg) {
+        return pkg != null && pkg.startsWith(FIT_PKG_PREFIX);
+    }
+    /** 单应用: 应用内 addContentView 自定义浮层超屏时限高+滚动 */
     private void hookGlobalOverlayFit(XC_LoadPackage.LoadPackageParam lp) {
         XC_MethodHook cb = new XC_MethodHook() {
             @Override
@@ -4328,7 +4338,7 @@ public class HookMain implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
     }
-    /** 全局: 所有应用子窗口(dialog/popup 型)超屏时限宽/限高+内部滚动 */
+    /** 单应用: 子窗口(dialog/popup 型)超屏时限宽/限高+内部滚动 */
     private void hookGlobalSubWindowFit(XC_LoadPackage.LoadPackageParam lp) {
         if ("com.android.systemui".equals(lp.packageName)) return;
         try {
