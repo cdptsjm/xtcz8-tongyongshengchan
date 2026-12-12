@@ -4624,6 +4624,30 @@ public class HookMain implements IXposedHookLoadPackage {
     private void hookSystemUI(XC_LoadPackage.LoadPackageParam lp) {
         hookKeyguardMediatorFixes(lp);
         hookKeyguardService(lp);
+        // 兜底: StatusBarWindowManager.add hook 未命中时, 从 WindowManagerImpl.addView 注入
+        try {
+            XposedHelpers.findAndHookMethod("android.view.WindowManagerImpl", lp.classLoader,
+                    "addView", View.class, ViewGroup.LayoutParams.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (sInjected) return;
+                                Object a0 = param.args[0];
+                                if (!(a0 instanceof View)) return;
+                                View v = (View) a0;
+                                if (v.getClass().getName().contains("StatusBarWindowView")) {
+                                    injectStatusBarContent(v);
+                                    XposedBridge.log(TAG + ": fallback inject from WindowManagerImpl.addView");
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            XposedBridge.log(TAG + ": fallback addView hook installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fallback addView hook failed: " + t);
+        }
         hookTileLayout(lp);
         // 0. 面板展开入口: 展开期间暂停"隐藏态强制 0 高度", 否则展开动画会被卡住
         try {
@@ -5527,8 +5551,11 @@ public class HookMain implements IXposedHookLoadPackage {
     /** SystemUI 侧写状态栏显示状态, 供 system_server 的稳定 insets 使用 */
     private static void writeBarShown(Context ctx, boolean shown) {
         if (ctx == null) return;
+        int v = shown ? 1 : 0;
+        if (sBarShownWritten == v) return;
         try {
-            Settings.Global.putInt(ctx.getContentResolver(), KEY_BAR_SHOWN, shown ? 1 : 0);
+            Settings.Global.putInt(ctx.getContentResolver(), KEY_BAR_SHOWN, v);
+            sBarShownWritten = v;
         } catch (Throwable ignored) {
         }
     }
@@ -6172,6 +6199,8 @@ public class HookMain implements IXposedHookLoadPackage {
     private void injectStatusBarContent(View statusBarWindowView) {
         if (!(statusBarWindowView instanceof ViewGroup)) return;
         final ViewGroup vg = (ViewGroup) statusBarWindowView;
+        if (sInjected) return;
+        sInjected = true;
         sStatusBarRoot = vg;
         try {
             int panelId = vg.getContext().getResources()
@@ -6292,6 +6321,17 @@ public class HookMain implements IXposedHookLoadPackage {
         // 唤出控制器
         final PeekController controller = new PeekController(vg, bar, handler);
         sController = controller;
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    PeekController c = sController;
+                    if (c != null) c.reconcile();
+                } catch (Throwable ignored) {
+                }
+                handler.postDelayed(this, 500);
+            }
+        }, 800);
         if (sLauncherNative && sLauncherForeground) {
             controller.setDesktopHidden(true);
         }
@@ -6436,7 +6476,7 @@ public class HookMain implements IXposedHookLoadPackage {
         int th = Settings.Global.getInt(cr, KEY_TRIGGER_HEIGHT, TRIGGER_HEIGHT_PX);
         sTriggerHeight = Math.max(TRIGGER_HEIGHT_PX, Math.min(16, th));
         sLauncherNative = Settings.Global.getInt(cr, KEY_LAUNCHER_NATIVE, 1) == 1;
-        sLauncherForeground = Settings.Global.getInt(cr, KEY_LAUNCHER_FG, 0) == 1;
+        // sLauncherForeground 由 SystemUI 轮询 isLauncherTop() 决定, 不再从设置读取(launcher 写入不可靠)
         sBackEnabled = Settings.Global.getInt(cr, KEY_BACK_GESTURE, 1) == 1;
         sGestureNavOn = Settings.Global.getInt(cr, KEY_GESTURE_NAV, 1) == 1;
         sNavMode3Key = Settings.Global.getInt(cr, KEY_NAV_MODE, 0) == 1;
@@ -6564,6 +6604,9 @@ public class HookMain implements IXposedHookLoadPackage {
 
     /* ---------------- 唤出控制器 ---------------- */
 
+    private static volatile boolean sInjected;
+    private static volatile int sBarShownWritten = -1;
+    private static volatile long sPanelOpenAt;
     static class PeekController {
         private final ViewGroup root;
         private final View bar;
@@ -6623,13 +6666,23 @@ public class HookMain implements IXposedHookLoadPackage {
 
         /** 桌面场景: 完全隐藏注入栏(窗口高度 0, 不抢 XTC 下拉手势) */
         void setDesktopHidden(boolean hidden) {
-            if (desktopHidden == hidden) return;
+            if (desktopHidden == hidden) {
+                refreshHandle();
+                return;
+            }
             desktopHidden = hidden;
             handler.removeCallbacks(autoHide);
             if (hidden) {
-                bar.setVisibility(View.GONE);
-                shown = false;
-                resize(0);
+                if (!peekEnabled) {
+                    // 常驻栏模式: 桌面也保持 48px
+                    resize(BAR_HEIGHT_PX);
+                    bar.setVisibility(View.VISIBLE);
+                    shown = true;
+                } else {
+                    bar.setVisibility(View.GONE);
+                    shown = false;
+                    resize(0);
+                }
             } else {
                 applyMode(peekEnabled);
             }
@@ -6655,6 +6708,34 @@ public class HookMain implements IXposedHookLoadPackage {
             try {
                 if (root.getHeight() <= BAR_HEIGHT_PX) {
                     panelOpen = false;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        /** 周期性状态校正: 根据窗口高度/面板可见性修正 panelOpen 与高度 */
+        void reconcile() {
+            try {
+                int h = root.getHeight();
+                boolean panelVis = false;
+                View p = sNotificationPanel;
+                if (p != null && p.getVisibility() == View.VISIBLE && p.getHeight() > 200) {
+                    panelVis = true;
+                }
+                long now = android.os.SystemClock.uptimeMillis();
+                if (panelOpen) {
+                    if (h <= BAR_HEIGHT_PX && !panelVis) {
+                        panelOpen = false;
+                        XposedBridge.log(TAG + ": reconcile panelOpen -> false (h=" + h + ")");
+                    } else if (now - sPanelOpenAt > 30000 && h <= BAR_HEIGHT_PX) {
+                        panelOpen = false;
+                        XposedBridge.log(TAG + ": reconcile panelOpen stale cleared");
+                    }
+                } else if (panelVis && h > BAR_HEIGHT_PX) {
+                    onPanelOpen();
+                }
+                if (!panelOpen && !shown && !desktopHidden && h > BAR_HEIGHT_PX) {
+                    resize(desiredHeight());
                 }
             } catch (Throwable ignored) {
             }
@@ -6719,6 +6800,7 @@ public class HookMain implements IXposedHookLoadPackage {
         }
 
         void onPanelOpen() {
+            sPanelOpenAt = android.os.SystemClock.uptimeMillis();
             panelOpen = true;
             touching = false;
             // 面板自带时钟/电量头部, 隐藏注入的栏避免双状态栏重叠
