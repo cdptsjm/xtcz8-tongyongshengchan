@@ -4271,6 +4271,7 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /** 临时诊断: 记录淘宝进程内新增的大尺寸视图类名 */
     /** 小屏弹窗适配只对指定应用生效 */
     private static final String FIT_PKG_PREFIX = "com.taobao.";
 
