@@ -220,6 +220,7 @@ public class HookMain implements IXposedHookLoadPackage {
         hookSwipeDismiss(lp);
         hookAllAppsBack(lp);
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
+        try { hookGlobalDialogFit(lp); } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
         try {
             if (lp.packageName != null && lp.packageName.startsWith("com.xtc")) {
@@ -4246,6 +4247,91 @@ public class HookMain implements IXposedHookLoadPackage {
             for (int i = 0; i < g.getChildCount(); i++) {
                 blackenDialog(g.getChildAt(i), depth + 1);
             }
+        }
+    }
+    /** 全局: 应用内子窗口(dialog 型 ty=2)超屏时限宽/限高+滚动 */
+
+    /** 全局: 让超大对话框适配 320x360 屏幕(限宽/限高+内部滚动) */
+    private void hookGlobalDialogFit(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> dlg = XposedHelpers.findClass("android.app.Dialog", lp.classLoader);
+            XposedHelpers.findAndHookMethod(dlg, "show", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    fitDialog((android.app.Dialog) param.thisObject);
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void fitDialog(final android.app.Dialog d) {
+        try {
+            final android.view.Window w = d.getWindow();
+            if (w == null) return;
+            final android.view.View decor = w.getDecorView();
+            if (decor == null) return;
+            decor.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if ("1".equals(String.valueOf(decor.getTag()))) return;
+                        android.util.DisplayMetrics dm =
+                                d.getContext().getResources().getDisplayMetrics();
+                        int maxW = dm.widthPixels - 12;
+                        int maxH = dm.heightPixels - 24;
+                        int dw = decor.getWidth();
+                        int dh = decor.getHeight();
+                        if (dh <= maxH && dw <= maxW) return;
+                        decor.setTag("1");
+                        android.view.WindowManager.LayoutParams lp = w.getAttributes();
+                        if (dh > maxH) {
+                            wrapDialogScroll(decor);
+                            lp.height = maxH;
+                            lp.width = maxW;
+                        } else if (dw > maxW) {
+                            lp.width = maxW;
+                        }
+                        w.setAttributes(lp);
+                        w.setLayout(lp.width, lp.height);
+                        XposedBridge.log(TAG + ": dialog fit " + dw + "x" + dh
+                                + " -> " + lp.width + "x" + lp.height);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, 250);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void wrapDialogScroll(android.view.View decor) {
+        try {
+            if (!(decor instanceof android.view.ViewGroup)) return;
+            android.view.ViewGroup dg = (android.view.ViewGroup) decor;
+            if (dg.getChildCount() == 1
+                    && dg.getChildAt(0) instanceof android.widget.ScrollView) return;
+            java.util.List<android.view.View> kids = new java.util.ArrayList<android.view.View>();
+            for (int i = 0; i < dg.getChildCount(); i++) {
+                kids.add(dg.getChildAt(i));
+            }
+            if (kids.isEmpty()) return;
+            dg.removeAllViews();
+            android.widget.FrameLayout inner =
+                    new android.widget.FrameLayout(dg.getContext());
+            for (android.view.View k : kids) {
+                inner.addView(k, new android.widget.FrameLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            }
+            android.widget.ScrollView sv = new android.widget.ScrollView(dg.getContext());
+            sv.setFillViewport(false);
+            sv.addView(inner, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            dg.addView(sv, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        } catch (Throwable ignored) {
         }
     }
     /** 修复 Settings 弹窗白底白字: 对话框窗口背景改为深色 */
