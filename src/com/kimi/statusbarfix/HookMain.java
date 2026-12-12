@@ -505,29 +505,40 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
     /** 系统无 shortcut 服务: 返回空 ShortcutManager 桩, 避免 getSystemService 为 null 崩溃 */
+    private static final java.util.Map<Object, Boolean> sShortcutStubs =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<Object, Boolean>());
+
+    private static Object defaultFor(Class<?> rt) {
+        if (rt == void.class) return null;
+        if (rt == boolean.class) return false;
+        if (rt == int.class) return 0;
+        if (rt == long.class) return 0L;
+        if (rt.isArray()) return java.lang.reflect.Array.newInstance(rt.getComponentType(), 0);
+        if (java.util.List.class.isAssignableFrom(rt)) return new java.util.ArrayList<Object>();
+        return null;
+    }
+
     private static void hookShortcutStub(XC_LoadPackage.LoadPackageParam lp) {
         try {
-            final Class<?> iface = Class.forName("android.content.pm.IShortcutService",
-                    false, lp.classLoader);
-            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(
-                    lp.classLoader, new Class<?>[]{iface},
-                    new java.lang.reflect.InvocationHandler() {
+            final Class<?> smc = XposedHelpers.findClass(
+                    "android.content.pm.ShortcutManager", lp.classLoader);
+            // 1. 为所有 ShortcutManager 方法做空实现兜底(仅对我们的桩实例生效)
+            for (final java.lang.reflect.Method m : smc.getDeclaredMethods()) {
+                if (m.getName().equals("getSystemService")) continue;
+                try {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
-                        public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
-                            Class<?> rt = m.getReturnType();
-                            if (rt == void.class) return null;
-                            if (rt == boolean.class) return false;
-                            if (rt == int.class) return 0;
-                            if (rt == long.class) return 0L;
-                            if (rt.isArray()) {
-                                return java.lang.reflect.Array.newInstance(rt.getComponentType(), 0);
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.thisObject != null
+                                    && sShortcutStubs.containsKey(param.thisObject)) {
+                                param.setResult(defaultFor(m.getReturnType()));
                             }
-                            if (java.util.List.class.isAssignableFrom(rt)) {
-                                return new java.util.ArrayList<Object>();
-                            }
-                            return null;
                         }
                     });
+                } catch (Throwable ignored) {
+                }
+            }
+            // 2. getSystemService("shortcut") 返回桩实例
             XposedHelpers.findAndHookMethod("android.app.ContextImpl", lp.classLoader,
                     "getSystemService", String.class, new XC_MethodHook() {
                         @Override
@@ -535,22 +546,56 @@ public class HookMain implements IXposedHookLoadPackage {
                             try {
                                 if (!"shortcut".equals(String.valueOf(param.args[0]))) return;
                                 if (param.getResult() != null) return;
-                                Class<?> smc = Class.forName("android.content.pm.ShortcutManager",
-                                        false, lp.classLoader);
-                                for (java.lang.reflect.Constructor<?> ctor : smc.getDeclaredConstructors()) {
-                                    Class<?>[] pt = ctor.getParameterTypes();
-                                    if (pt.length == 2 && pt[1] == iface) {
-                                        ctor.setAccessible(true);
-                                        param.setResult(ctor.newInstance(param.thisObject, proxy));
-                                        return;
+                                Object stub = null;
+                                // 优先用隐藏构造器(Context, IShortcutService)
+                                try {
+                                    Class<?> iface = Class.forName(
+                                            "android.content.pm.IShortcutService", false,
+                                            lp.classLoader);
+                                    Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                                            lp.classLoader, new Class<?>[]{iface},
+                                            new java.lang.reflect.InvocationHandler() {
+                                                @Override
+                                                public Object invoke(Object p,
+                                                        java.lang.reflect.Method m, Object[] a) {
+                                                    return defaultFor(m.getReturnType());
+                                                }
+                                            });
+                                    for (java.lang.reflect.Constructor<?> ctor
+                                            : smc.getDeclaredConstructors()) {
+                                        Class<?>[] pt = ctor.getParameterTypes();
+                                        if (pt.length == 2 && pt[1] == iface) {
+                                            ctor.setAccessible(true);
+                                            stub = ctor.newInstance(param.thisObject, proxy);
+                                            break;
+                                        }
                                     }
+                                } catch (Throwable ignored) {
+                                }
+                                // 兜底: Unsafe 分配实例
+                                if (stub == null) {
+                                    try {
+                                        Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                                        java.lang.reflect.Field uf =
+                                                unsafeCls.getDeclaredField("theUnsafe");
+                                        uf.setAccessible(true);
+                                        Object unsafe = uf.get(null);
+                                        stub = unsafeCls.getMethod("allocateInstance", Class.class)
+                                                .invoke(unsafe, smc);
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                if (stub != null) {
+                                    sShortcutStubs.put(stub, Boolean.TRUE);
+                                    param.setResult(stub);
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                     });
+            XposedBridge.log(TAG + ": shortcut stub installed");
         } catch (Throwable t) {
-            // 静默: 部分进程可能没有该类
+            XposedBridge.log(TAG + ": shortcut stub failed: " + t);
         }
     }
     /** 轮询状态栏根视图/面板, 面板可见时应用控制中心与通知布局 */
@@ -3293,6 +3338,16 @@ public class HookMain implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         installFace((android.app.Activity) param.thisObject);
+                        final android.app.Activity act0 = (android.app.Activity) param.thisObject;
+                        applyPageTransparency(act0, sLauncherCtx);
+                        startPageTransparencyLoop(act0);
+                        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        applyPageTransparency(act0, sLauncherCtx);
+                                    }
+                                }, 1500);
                         final Context c = sLauncherCtx;
                         if (c == null) return;
                         if (Settings.Global.getInt(c.getContentResolver(),
@@ -6952,6 +7007,185 @@ public class HookMain implements IXposedHookLoadPackage {
     }
 
     /** 在桌面根布局最底层插入表盘文字层 */
+    private static View sPageWallpaper;
+    private static final String PAGE_WP_TAG = "z8sbf_page_wp";
+
+    /** 页面透明模式: 循环维持壁纸层与表盘文字可见性 */
+    static void startPageTransparencyLoop(final android.app.Activity act) {
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Context c = act;
+                    boolean on = pageTransparentEnabled(c);
+                    if (on) {
+                        ensurePageWallpaper(act);
+                        applyPageTransparency(act, c);
+                        updateFaceVisibility(act);
+                    } else {
+                        removePageWallpaper(act);
+                    }
+                } catch (Throwable ignored) {
+                }
+                h.postDelayed(this, 700);
+            }
+        }, 800);
+    }
+
+    private static void ensurePageWallpaper(android.app.Activity act) {
+        try {
+            if (sPageWallpaper != null && sPageWallpaper.getParent() != null) return;
+            android.view.ViewGroup content =
+                    (android.view.ViewGroup) act.findViewById(android.R.id.content);
+            if (content == null) return;
+            android.widget.ImageView iv = new android.widget.ImageView(act);
+            iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            try {
+                android.app.WallpaperManager wm =
+                        android.app.WallpaperManager.getInstance(act);
+                android.graphics.drawable.Drawable d = wm.getDrawable();
+                if (d != null) iv.setImageDrawable(d);
+            } catch (Throwable ignored) {
+            }
+            iv.setTag(PAGE_WP_TAG);
+            content.addView(iv, 0, new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            sPageWallpaper = iv;
+            XposedBridge.log(TAG + ": page wallpaper added");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": page wallpaper failed: " + t);
+        }
+    }
+
+    private static void removePageWallpaper(android.app.Activity act) {
+        try {
+            android.view.ViewGroup content =
+                    (android.view.ViewGroup) act.findViewById(android.R.id.content);
+            if (content != null && sPageWallpaper != null
+                    && sPageWallpaper.getParent() == content) {
+                content.removeView(sPageWallpaper);
+            }
+            sPageWallpaper = null;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 只有时钟页显示表盘文字 */
+    private static void updateFaceVisibility(android.app.Activity act) {
+        try {
+            android.view.View face = act.findViewById(0);
+            android.view.View content = act.findViewById(android.R.id.content);
+            if (!(content instanceof android.view.ViewGroup)) return;
+            android.view.ViewGroup cg = (android.view.ViewGroup) content;
+            android.view.View pager = findViewByName(cg, "HomeViewPager");
+            if (pager == null) return;
+            int cur = (Integer) XposedHelpers.callMethod(pager, "getCurrentItem");
+            Object adapter = XposedHelpers.callMethod(pager, "getAdapter");
+            int clockIdx = -1;
+            if (adapter != null) {
+                int count = (Integer) XposedHelpers.callMethod(adapter, "getCount");
+                for (int i = 0; i < count; i++) {
+                    try {
+                        Object item = XposedHelpers.callMethod(adapter, "getItem", i);
+                        String cn = item == null ? "" : item.getClass().getName();
+                        if (cn.contains("ClockFragment")) {
+                            clockIdx = i;
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            android.view.View faceView = findViewByTag(cg, FACE_TAG);
+            if (faceView != null) {
+                faceView.setVisibility(clockIdx >= 0 && cur == clockIdx
+                        ? android.view.View.VISIBLE : android.view.View.GONE);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static android.view.View findViewByName(android.view.View v, String name) {
+        if (v == null) return null;
+        if (v.getClass().getName().contains(name)) return v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                android.view.View r = findViewByName(g.getChildAt(i), name);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+
+    private static android.view.View findViewByTag(android.view.View v, String tag) {
+        if (v == null) return null;
+        if (tag.equals(v.getTag())) return v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                android.view.View r = findViewByTag(g.getChildAt(i), tag);
+                if (r != null) return r;
+            }
+        }
+        return null;
+    }
+    /** 页面透明/透壁纸 */
+    static boolean pageTransparentEnabled(Context c) {
+        try {
+            return c != null && Settings.Global.getInt(
+                    c.getContentResolver(), "z8sbf_page_transparent", 0) == 1;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static void applyPageTransparency(android.app.Activity act, Context c) {
+        if (act == null || c == null) return;
+        if (!pageTransparentEnabled(c)) return;
+        try {
+            android.view.View root = act.getWindow().getDecorView();
+            int n = clearPageBackground(root, 0);
+            XposedBridge.log(TAG + ": page transparent applied n=" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": page transparent failed: " + t);
+        }
+    }
+
+    private static int clearPageBackground(android.view.View v, int depth) {
+        if (v == null || depth > 14) return 0;
+        int n = 0;
+        try {
+            String cn = v.getClass().getName();
+            if (cn.contains("SlideBackgroundView")) {
+                v.setVisibility(View.GONE);
+                n++;
+            } else if (cn.contains("HomeViewPager")) {
+                for (java.lang.reflect.Field f : v.getClass().getDeclaredFields()) {
+                    if (f.getType() == android.graphics.Bitmap.class) {
+                        f.setAccessible(true);
+                        f.set(v, null);
+                    }
+                }
+                v.setBackground(null);
+                v.invalidate();
+                n++;
+            } else if (cn.contains("FrameViewGroup")) {
+                v.setBackground(null);
+                n++;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup g = (android.view.ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                n += clearPageBackground(g.getChildAt(i), depth + 1);
+            }
+        }
+        return n;
+    }
     private static void installFace(android.app.Activity act) {
         try {
             android.view.ViewGroup content =
