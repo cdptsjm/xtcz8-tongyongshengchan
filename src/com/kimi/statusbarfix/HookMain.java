@@ -198,6 +198,7 @@ public class HookMain implements IXposedHookLoadPackage {
     public static final String KEY_FACE_COLOR = "z8sbf_face_color";
     /** 是否显示桌面表盘文字 */
     public static final String KEY_FACE_SHOW = "z8sbf_face_show";
+    public static final String KEY_PAGE_TRANSPARENT = "z8sbf_page_transparent";
     /** 禁用 IM 推送服务(PushService/InnerService) */
     public static final String KEY_DISABLE_PUSH = "z8sbf_disable_push";
     /** 开机 stopped 进程看门狗 */
@@ -3310,6 +3311,8 @@ public class HookMain implements IXposedHookLoadPackage {
                             if (a == null) return;
                             if (!a.getClass().getName().contains("DynamicFragmentAdapter")) return;
                             sPageAdapter = a;
+                            registerPageChangeListener(param.thisObject, lp);
+                            hookPageScrolled(lp);
                             for (java.lang.reflect.Field fld : a.getClass().getDeclaredFields()) {
                                 if (java.util.List.class.isAssignableFrom(fld.getType())) {
                                     fld.setAccessible(true);
@@ -3340,7 +3343,8 @@ public class HookMain implements IXposedHookLoadPackage {
                         installFace((android.app.Activity) param.thisObject);
                         final android.app.Activity act0 = (android.app.Activity) param.thisObject;
                         applyPageTransparency(act0, sLauncherCtx);
-                        startPageTransparencyLoop(act0);
+                        applyTransparencyNow(act0);
+                        installPageTransparencyObserver(act0);
                         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                                 new Runnable() {
                                     @Override
@@ -7011,63 +7015,150 @@ public class HookMain implements IXposedHookLoadPackage {
     private static final String PAGE_WP_TAG = "z8sbf_page_wp";
 
     /** 页面透明模式: 循环维持壁纸层与表盘文字可见性 */
-    static void startPageTransparencyLoop(final android.app.Activity act) {
-        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-        h.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Context c = act;
-                    boolean on = pageTransparentEnabled(c);
-                    if (on) {
-                        ensurePageWallpaper(act);
-                        applyPageTransparency(act, c);
-                        updateFaceVisibility(act);
-                    } else {
-                        removePageWallpaper(act);
-                    }
-                } catch (Throwable ignored) {
-                }
-                h.postDelayed(this, 700);
-            }
-        }, 800);
-    }
+    private static View sPageWallpaperView;
 
-    private static void ensurePageWallpaper(android.app.Activity act) {
+    /** 在窗口底层插入系统壁纸图层 */
+    static void ensurePageWallpaper(android.app.Activity act) {
         try {
-            if (sPageWallpaper != null && sPageWallpaper.getParent() != null) return;
-            android.view.ViewGroup content =
-                    (android.view.ViewGroup) act.findViewById(android.R.id.content);
-            if (content == null) return;
+            if (sPageWallpaperView != null && sPageWallpaperView.getParent() != null) return;
+            android.view.View decor = act.getWindow().getDecorView();
+            if (!(decor instanceof android.view.ViewGroup)) return;
+            android.view.ViewGroup dg = (android.view.ViewGroup) decor;
             android.widget.ImageView iv = new android.widget.ImageView(act);
             iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            boolean ok = false;
             try {
-                android.app.WallpaperManager wm =
-                        android.app.WallpaperManager.getInstance(act);
+                android.app.WallpaperManager wm = android.app.WallpaperManager.getInstance(act);
                 android.graphics.drawable.Drawable d = wm.getDrawable();
-                if (d != null) iv.setImageDrawable(d);
+                if (d != null) {
+                    iv.setImageDrawable(d);
+                    ok = true;
+                }
             } catch (Throwable ignored) {
             }
-            iv.setTag(PAGE_WP_TAG);
-            content.addView(iv, 0, new android.view.ViewGroup.LayoutParams(
+            if (!ok) return;
+            dg.addView(iv, 0, new android.view.ViewGroup.LayoutParams(
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-            sPageWallpaper = iv;
-            XposedBridge.log(TAG + ": page wallpaper added");
+            sPageWallpaperView = iv;
+            XposedBridge.log(TAG + ": page wallpaper view added");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": page wallpaper failed: " + t);
         }
     }
 
-    private static void removePageWallpaper(android.app.Activity act) {
+    static void removePageWallpaper() {
         try {
-            android.view.ViewGroup content =
-                    (android.view.ViewGroup) act.findViewById(android.R.id.content);
-            if (content != null && sPageWallpaper != null
-                    && sPageWallpaper.getParent() == content) {
-                content.removeView(sPageWallpaper);
+            View v = sPageWallpaperView;
+            if (v != null && v.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) v.getParent()).removeView(v);
             }
-            sPageWallpaper = null;
+            sPageWallpaperView = null;
+        } catch (Throwable ignored) {
+        }
+    }    private static volatile android.app.Activity sLauncherAct;
+    private static volatile Object sPagePager;
+    private static volatile boolean sPageObserverInstalled;
+
+    /** 应用/取消页面透明(壁纸透出) */
+    static void applyTransparencyNow(android.app.Activity act) {
+        if (act == null) return;
+        try {
+            Context c = act;
+            sLauncherAct = act;
+            if (pageTransparentEnabled(c)) {
+                ensurePageWallpaper(act);
+                applyPageTransparency(act, c);
+                updateFaceVisibility(act);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static volatile long sLastPageApplyAt;
+
+    /** 页面切换后短时多次重应用(替代 700ms 轮询) */
+    static void postApplyPageState() {
+        final android.app.Activity act = sLauncherAct;
+        if (act == null) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - sLastPageApplyAt < 300) return;
+        sLastPageApplyAt = now;
+        final android.os.Handler h =
+                new android.os.Handler(android.os.Looper.getMainLooper());
+        for (final int delay : new int[]{0, 250, 700, 1500}) {
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    applyTransparencyNow(act);
+                }
+            }, delay);
+        }
+    }
+
+    private static volatile boolean sPageScrolledHooked;
+
+    /** 兜底: ViewPager.onPageScrolled 触发页面状态重应用 */
+    static void hookPageScrolled(XC_LoadPackage.LoadPackageParam lp) {
+        if (sPageScrolledHooked) return;
+        sPageScrolledHooked = true;
+        try {
+            Class<?> vp = XposedHelpers.findClass(
+                    "android.support.v4.view.ViewPager", lp.classLoader);
+            for (final Method m : vp.getDeclaredMethods()) {
+                if (!"onPageScrolled".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        postApplyPageState();
+                    }
+                });
+            }
+            XposedBridge.log(TAG + ": onPageScrolled hooked");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": onPageScrolled hook failed: " + t);
+        }
+    }    /** 监听 ViewPager 页面切换 */
+    static void registerPageChangeListener(Object pager, XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            if (pager == null || sPagePager == pager) return;
+            sPagePager = pager;
+            Class<?> iface = Class.forName(
+                    "android.support.v4.view.ViewPager$OnPageChangeListener",
+                    false, lp.classLoader);
+            Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    lp.classLoader, new Class<?>[]{iface},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) {
+                            if ("onPageSelected".equals(m.getName())) {
+                                postApplyPageState();
+                            }
+                            return null;
+                        }
+                    });
+            XposedHelpers.callMethod(pager, "addOnPageChangeListener", proxy);
+            XposedBridge.log(TAG + ": page change listener installed");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": page change listener failed: " + t);
+        }
+    }
+
+    /** 设置变化监听: 开关切换后立即重应用 */
+    static void installPageTransparencyObserver(Context c) {
+        if (c == null || sPageObserverInstalled) return;
+        sPageObserverInstalled = true;
+        try {
+            c.getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor(KEY_PAGE_TRANSPARENT), false,
+                    new android.database.ContentObserver(
+                            new android.os.Handler(android.os.Looper.getMainLooper())) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            XposedBridge.log(TAG + ": page transparent setting changed");
+                            postApplyPageState();
+                        }
+                    });
         } catch (Throwable ignored) {
         }
     }
@@ -7136,7 +7227,7 @@ public class HookMain implements IXposedHookLoadPackage {
     static boolean pageTransparentEnabled(Context c) {
         try {
             return c != null && Settings.Global.getInt(
-                    c.getContentResolver(), "z8sbf_page_transparent", 0) == 1;
+                    c.getContentResolver(), KEY_PAGE_TRANSPARENT, 1) == 1;
         } catch (Throwable t) {
             return false;
         }

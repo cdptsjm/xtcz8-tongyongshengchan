@@ -94,6 +94,8 @@ public class MainActivity extends Activity {
         addSection(root, "桌面");
         addSwitch(root, "隐藏其他桌面页面", "开启后只保留联系人 / 表盘 / 应用，其余页面全部隐藏",
                 HookMain.KEY_HIDE_OTHER_PAGES, 0);
+        addSwitch(root, "桌面透壁纸", "桌面其他页（联系人/应用）背景透明，直接显示系统壁纸（切换后需重启桌面生效）", 
+                HookMain.KEY_PAGE_TRANSPARENT, 1);
         addSwitch(root, "联系人页使用系统通讯录", "桌面联系人页直接显示系统通讯录（添加联系人也写入系统通讯录）",
                 HookMain.KEY_SYSTEM_CONTACTS, 1);
         addSwitch(root, "全局伪装已登录", "让桌面以为账号已登录/已绑定（无法登录 XTC 账号时使用）",
