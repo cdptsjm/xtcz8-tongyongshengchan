@@ -221,6 +221,8 @@ public class HookMain implements IXposedHookLoadPackage {
         hookAllAppsBack(lp);
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
         try { hookGlobalDialogFit(lp); } catch (Throwable ignored) { }
+        try { hookGlobalSubWindowFit(lp); } catch (Throwable ignored) { }
+        try { hookGlobalOverlayFit(lp); } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
         try {
             if (lp.packageName != null && lp.packageName.startsWith("com.xtc")) {
@@ -4265,6 +4267,129 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /** 全局: 应用内 addContentView 自定义浮层超屏时限高+滚动 */
+    private void hookGlobalOverlayFit(XC_LoadPackage.LoadPackageParam lp) {
+        XC_MethodHook cb = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object a0 = param.args[0];
+                    if (!(a0 instanceof View)) return;
+                    final View v = (View) a0;
+                    v.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            fitOverlay(v);
+                        }
+                    }, 300);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        try {
+            XposedHelpers.findAndHookMethod("android.view.Window", lp.classLoader,
+                    "addContentView", View.class, ViewGroup.LayoutParams.class, cb);
+        } catch (Throwable ignored) {
+        }
+        try {
+            XposedHelpers.findAndHookMethod("com.android.internal.policy.PhoneWindow",
+                    lp.classLoader, "addContentView", View.class,
+                    ViewGroup.LayoutParams.class, cb);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void fitOverlay(View v) {
+        try {
+            if (!(v instanceof android.view.ViewGroup)) return;
+            if ("1".equals(String.valueOf(v.getTag()))) return;
+            android.util.DisplayMetrics dm =
+                    v.getContext().getResources().getDisplayMetrics();
+            int maxW = dm.widthPixels - 12;
+            int maxH = dm.heightPixels - 24;
+            int dw = v.getWidth();
+            int dh = v.getHeight();
+            if (dw <= maxW && dh <= maxH) return;
+            v.setTag("1");
+            android.view.ViewGroup.LayoutParams lp = v.getLayoutParams();
+            if (dh > maxH) {
+                wrapDialogScroll(v);
+                if (lp != null) {
+                    lp.height = maxH;
+                    if (dw > maxW) lp.width = maxW;
+                    v.setLayoutParams(lp);
+                }
+            } else if (lp != null) {
+                lp.width = maxW;
+                v.setLayoutParams(lp);
+            }
+            XposedBridge.log(TAG + ": overlay fit " + dw + "x" + dh
+                    + " -> " + (lp == null ? "?" : lp.width + "x" + lp.height));
+        } catch (Throwable ignored) {
+        }
+    }
+    /** 全局: 所有应用子窗口(dialog/popup 型)超屏时限宽/限高+内部滚动 */
+    private void hookGlobalSubWindowFit(XC_LoadPackage.LoadPackageParam lp) {
+        if ("com.android.systemui".equals(lp.packageName)) return;
+        try {
+            XposedHelpers.findAndHookMethod("android.view.WindowManagerImpl", lp.classLoader,
+                    "addView", View.class, ViewGroup.LayoutParams.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object a0 = param.args[0];
+                                Object a1 = param.args[1];
+                                if (!(a0 instanceof View)) return;
+                                if (!(a1 instanceof android.view.WindowManager.LayoutParams)) return;
+                                android.view.WindowManager.LayoutParams wlp =
+                                        (android.view.WindowManager.LayoutParams) a1;
+                                int ty = wlp.type;
+                                if (!(ty == 2 || (ty >= 1000 && ty <= 1003))) return;
+                                final View v = (View) a0;
+                                final android.view.WindowManager wm =
+                                        (android.view.WindowManager) param.thisObject;
+                                v.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        fitSubWindow(v, wlp, wm);
+                                    }
+                                }, 300);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void fitSubWindow(View v,
+            android.view.WindowManager.LayoutParams wlp,
+            android.view.WindowManager wm) {
+        try {
+            if (!(v instanceof android.view.ViewGroup)) return;
+            if ("1".equals(String.valueOf(v.getTag()))) return;
+            android.util.DisplayMetrics dm =
+                    v.getContext().getResources().getDisplayMetrics();
+            int maxW = dm.widthPixels - 12;
+            int maxH = dm.heightPixels - 24;
+            int dw = v.getWidth();
+            int dh = v.getHeight();
+            if (dw <= maxW && dh <= maxH) return;
+            v.setTag("1");
+            if (dh > maxH) {
+                wrapDialogScroll(v);
+                wlp.height = maxH;
+                wlp.width = maxW;
+            } else if (dw > maxW) {
+                wlp.width = maxW;
+            }
+            wm.updateViewLayout(v, wlp);
+            XposedBridge.log(TAG + ": subwindow fit " + dw + "x" + dh
+                    + " -> " + wlp.width + "x" + wlp.height);
+        } catch (Throwable ignored) {
+        }
+    }
     private static void fitDialog(final android.app.Dialog d) {
         try {
             final android.view.Window w = d.getWindow();
