@@ -228,6 +228,7 @@ public class HookMain implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
+        try { hookGlobalTy2Fit(lp); } catch (Throwable ignored) { }
         try {
             if (lp.packageName != null && lp.packageName.startsWith("com.xtc")) {
                 hookXtcTimeoutWrites(lp);
@@ -4257,6 +4258,89 @@ public class HookMain implements IXposedHookLoadPackage {
     }
     /** 全局: 应用内子窗口(dialog 型 ty=2)超屏时限宽/限高+滚动 */
 
+    /** 全局: 所有 ty=2 窗口若超出屏幕, 缩放并重新定位到屏幕内 */
+    private static void hookGlobalTy2Fit(XC_LoadPackage.LoadPackageParam lp) {
+        if ("com.android.systemui".equals(lp.packageName)) return;
+        try {
+            final Class<?> wmg = XposedHelpers.findClass(
+                    "android.view.WindowManagerGlobal", lp.classLoader);
+            int n = 0;
+            for (final java.lang.reflect.Method m : wmg.getDeclaredMethods()) {
+                if (!"addView".equals(m.getName())) continue;
+                if (m.getParameterTypes().length < 2) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object a0 = param.args[0];
+                            Object a1 = param.args[1];
+                            if (!(a0 instanceof View)) return;
+                            if (!(a1 instanceof android.view.WindowManager.LayoutParams)) return;
+                            android.view.WindowManager.LayoutParams wlp =
+                                    (android.view.WindowManager.LayoutParams) a1;
+                            if (wlp.type != 2) return;
+                            final View v = (View) a0;
+                            v.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    fitTy2Window(v);
+                                }
+                            }, 400);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            if (n > 0) {
+                XposedBridge.log(TAG + ": ty2 fit hook x" + n + " (" + lp.packageName + ")");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void fitTy2Window(View v) {
+        try {
+            if (!(v instanceof android.view.ViewGroup)) return;
+            if ("1".equals(String.valueOf(v.getTag()))) return;
+            android.util.DisplayMetrics dm =
+                    v.getContext().getResources().getDisplayMetrics();
+            int sw = dm.widthPixels;
+            int sh = dm.heightPixels;
+            int w = v.getWidth();
+            int h = v.getHeight();
+            if (w <= 0 || h <= 0) return;
+            int[] loc = new int[2];
+            v.getLocationOnScreen(loc);
+            int tol = 4;
+            boolean out = loc[0] < -tol || loc[1] < -tol
+                    || loc[0] + w > sw + tol || loc[1] + h > sh + tol;
+            if (!out && w <= sw && h <= sh) return;
+            v.setTag("1");
+            float s = 1f;
+            if (loc[0] < -tol || loc[1] < -tol || w > sw + tol || h > sh + tol) {
+                s = Math.min((float) sw / w, (float) sh / h);
+                if (s > 1f) s = 1f;
+                if (s < 1f) {
+                    v.setPivotX(0f);
+                    v.setPivotY(0f);
+                    v.setScaleX(s);
+                    v.setScaleY(s);
+                }
+            }
+            float rw = w * s;
+            float rh = h * s;
+            float curX = loc[0] + v.getTranslationX();
+            float curY = loc[1] + v.getTranslationY();
+            float dx = (sw - rw) / 2f - curX;
+            float dy = (sh - rh) / 2f - curY;
+            v.setTranslationX(v.getTranslationX() + dx);
+            v.setTranslationY(v.getTranslationY() + dy);
+            XposedBridge.log(TAG + ": ty2 fit " + w + "x" + h + " at " + loc[0] + ","
+                    + loc[1] + " scale=" + s);
+        } catch (Throwable ignored) {
+        }
+    }
     /** 单应用: 超大对话框适配 320x360 屏幕(限宽/限高+内部滚动) */
     private void hookGlobalDialogFit(XC_LoadPackage.LoadPackageParam lp) {
         try {
