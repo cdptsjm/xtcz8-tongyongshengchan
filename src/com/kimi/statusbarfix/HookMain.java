@@ -219,6 +219,9 @@ public class HookMain implements IXposedHookLoadPackage {
         // 所有进程: 返回手势相关(屏蔽 SwipeDismissLayout + BACK 广播接收)
         hookSwipeDismiss(lp);
         hookAllAppsBack(lp);
+        // 保留 App Settings 的每应用 DPI，但修正其遗留的 screenWidthDp/HeightDp，
+        // 否则 Dialog/Popup 会按错误的小窗口像素尺寸创建并被裁剪。
+        try { DpiMetricsCompat.install(lp); } catch (Throwable ignored) { }
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
         try {
