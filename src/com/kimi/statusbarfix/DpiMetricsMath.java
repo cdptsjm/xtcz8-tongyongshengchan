@@ -36,4 +36,13 @@ final class DpiMetricsMath {
         int heightDp = Math.max(1, (int) (physicalHeight / density + 0.5f));
         return new int[]{widthDp, heightDp, Math.min(widthDp, heightDp)};
     }
+
+    /** Pixel bounds an app derives from its Configuration at its chosen density. */
+    static int[] pixelBoundsFromDp(int widthDp, int heightDp, int densityDpi) {
+        float density = densityDpi / DENSITY_DEFAULT;
+        return new int[]{
+                Math.round(widthDp * density),
+                Math.round(heightDp * density)
+        };
+    }
 }

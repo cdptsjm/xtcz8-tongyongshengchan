@@ -23,6 +23,14 @@ public final class DpiMetricsMathTest {
                 "system-density app must not be touched");
         check(!DpiMetricsMath.needsRepair(0, 360, 120, 320, 120, 124),
                 "invalid display must be ignored");
+        int[] bad = DpiMetricsMath.pixelBoundsFromDp(160, 165, 120);
+        check(bad[0] == 120 && bad[1] == 124, "160x165dp at 120dpi is 120x124px");
+        check(DpiMetricsMath.needsRepair(320, 360, 120, 320, bad[0], bad[1]),
+                "DisplayMetrics px can be correct while Configuration dp bounds are wrong");
+        int[] good = DpiMetricsMath.pixelBoundsFromDp(427, 480, 120);
+        check(good[0] == 320 && good[1] == 360, "427x480dp at 120dpi is 320x360px");
+        check(!DpiMetricsMath.needsRepair(320, 360, 120, 320, good[0], good[1]),
+                "repaired Configuration bounds must be idempotent");
         System.out.println("DpiMetricsMathTest: PASS (" + sChecks + " checks)");
     }
 

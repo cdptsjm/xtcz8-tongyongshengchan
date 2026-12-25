@@ -1,4 +1,4 @@
-# v3.4.55：保留 App Settings DPI 的窗口度量修复
+# v3.4.57：保留 App Settings DPI 的窗口度量修复
 
 ## 问题
 
@@ -6,11 +6,13 @@ App Settings 通过 `Context.createConfigurationContext()` 修改每应用的
 `Configuration.densityDpi`，但没有同步 `screenWidthDp/screenHeightDp`。
 Z8 的原生配置是 320×360px、320dpi、宽 160dp、高 165dp；若某应用手填 120dpi：
 
-- 应用看到的像素范围变成 `160×0.75 = 120px`、`165×0.75 ≈ 124px`；
+- 实测应用 `DisplayMetrics.widthPixels × heightPixels` 仍是物理 `320×360`，
+  但 `Configuration.screenWidthDp × density` 算出的逻辑范围是
+  `160×0.75 = 120px`、`165×0.75 ≈ 124px`；
 - 应用真正铺满 Activity 时窗口仍由 WMS 按物理 320×360px 给出；
-- Dialog/Popup 以应用自己的 `DisplayMetrics` 为上限测量，于是建成 120×124px
-  的小 Surface，而按密度排版的 Dialog 内容可宽约 218px，右侧和底部被自己的
-  Surface 裁掉。
+- 依赖 `Configuration.screenWidthDp × density` 计算窗口上限的应用（淘宝等
+  Dialog/Popup）于是请求 120×124px 的小 Surface，而按密度排版的 Dialog
+  内容可宽约 218px，右侧和底部被自己的 Surface 裁掉。
 
 该问题与具体应用无关，只要应用使用了 App Settings 的自定义 DPI 并创建
 Dialog、Popup、AlertDialog 等子窗口，都可能触发。
@@ -20,7 +22,8 @@ Dialog、Popup、AlertDialog 等子窗口，都可能触发。
 新增 `DpiMetricsCompat`，在 `ContextWrapper.attachBaseContext` 返回之后检查：
 
 1. 应用当前 `densityDpi` 必须与系统 `Resources.getSystem()` 的密度不同；
-2. 应用当前 `DisplayMetrics.widthPixels × heightPixels` 必须与物理屏尺寸不一致。
+2. 应用当前 `screenWidthDp × density`、`screenHeightDp × density` 算出的逻辑
+   像素范围必须与物理屏尺寸不一致。
 
 只有同时满足时，保留应用选定的 `densityDpi/density/scaledDensity`，把
 `screenWidthDp/screenHeightDp/smallestScreenWidthDp` 修成：
@@ -30,7 +33,8 @@ widthDp  = round(物理宽px / (dpi / 160))
 heightDp = round(物理高px / (dpi / 160))
 ```
 
-并把这套一致的 dp 边界和物理像素宽高写回 `Resources`。例如 120dpi：
+并把一致的 dp 边界写回 `Resources`，同时确保 `DisplayMetrics` 的物理像素宽高
+为 320×360。例如 120dpi：
 
 - `widthDp = round(320 / 0.75) = 427`
 - `heightDp = round(360 / 0.75) = 480`
@@ -45,8 +49,9 @@ heightDp = round(物理高px / (dpi / 160))
 ## 诊断与关闭
 
 - Xposed 日志标记：`Z8StatusBarFix.DpiMetrics`
-- 每进程首次成功修复的预期日志示例：
-  `fixed com.taobao.taobao dpi=120 px=120x124 -> 320x360 dp=427x480 sw=427 density=0.75`
+- 每进程首次成功修复的实测日志示例：
+  `probe com.taobao.taobao ctx=TaobaoApplication enabled=true cfgDpi=120 dmDpi=120 density=0.75 px=320x360 dp=160x165 sw=160 sysDpi=320 sysPx=320x360`
+  `fixed com.taobao.taobao dpi=120 cfgPx=120x124 dmPx=320x360 -> 320x360 dp=427x480 sw=427 density=0.75`
 - 运行期关闭（修改设置后需强制停止/重开目标应用或重启，模块每进程只读一次）：
   `adb shell settings put global z8sbf_dpi_metrics_fix 0`
 - 恢复：
@@ -54,17 +59,27 @@ heightDp = round(物理高px / (dpi / 160))
 
 ## 已验证
 
-- `DpiMetricsMathTest`：22 项纯计算断言通过（120/160/200/240/480dpi、幂等、
-  非自定义密度和非法尺寸跳过）。
-- Android 8.1 API 编译、D8、签名通过，APK 版本为 v3.4.55 / versionCode 73。
-- APK SHA-256：`1F4910FD161E433354DFB82CABAE66AA84A7671941B28ED2A21FDBFEB88082A1`
-- 设备断线期间无法做运行时与界面验证；该修复需上线后安装新 APK 并查看上述日志。
+- `DpiMetricsMathTest`：26 项纯计算断言通过（120/160/200/240/480dpi、幂等、
+  非自定义密度、非法尺寸，以及“DisplayMetrics 像素正确但 Configuration dp 错”的场景）。
+- Android 8.1 API 编译、D8、签名通过，APK 版本为 v3.4.57 / versionCode 75。
+- APK SHA-256：`AA67431EBF5599971E5DB2C9299D85F313C860A0C629D5CC91147152DFBDF58F`
+- 经 SSH 在远程 Z8 上安装并重启，日志已确认 11 次成功修复，覆盖
+  `com.taobao.taobao`（120dpi）、`com.android.settings`（150dpi）、
+  `com.android.phone`、`com.google.android.deskclock`、
+  `com.google.android.apps.photosgo`、`com.android.packageinstaller`（200dpi）。
+- 淘宝隐私弹窗的 WMS 窗口由修复前 `Requested 120×124、frame [100,118][220,242]`
+  变为 `Requested 218×360、frame [51,0][269,360]`，右侧和底部文本/按钮完整可见。
+  系统桌面与 150dpi 的系统设置界面也已实机检查正常。
+- 设备上的 `ModSettings.xml` 未修改：淘宝 `/dpi=120`、系统设置 `/dpi=150`、
+  Chrome `/dpi=200` 均保持原值。
+
+修复后淘宝隐私弹窗实拍：
+
+![修复后的淘宝隐私弹窗](DPI窗口度量修复-v3.4.57.png)
 
 ## 上线后的只读验收
 
 1. 重开一个手填过 DPI 的应用，确认模块日志出现 `fixed <包名> ... -> 320x360`。
-2. 打开其 Dialog，`uiautomator dump` 中该窗口根节点宽度应接近
-   `round(物理宽 / density)`，不再是 120px（120dpi 时约 218px），窗口应居中且文本完整。
-3. 若日志中的 `->` 后仍为 120x124，说明该 ROM 连直接校准的 DisplayMetrics 也被
-   后续流程覆盖，需要改用基于 `ResourcesManager`/`ConfigurationContext` 的后续
-   兜底方案；不要继续逐个应用做弹窗缩放。
+2. 检查 Dialog 的 WMS 窗口：应以内容实际需要为上限，而非固定的 120×124。
+   淘宝 120dpi 下已实测为 `218×360`，文本自动换行、按钮可见。
+3. 如要临时关闭兼容层，可执行诊断与关闭一节的 settings 命令并重启目标应用。

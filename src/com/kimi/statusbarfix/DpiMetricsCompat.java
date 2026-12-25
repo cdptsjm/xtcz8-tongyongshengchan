@@ -28,6 +28,7 @@ final class DpiMetricsCompat {
 
     private static volatile int sEnabled = -1;
     private static volatile boolean sNormalizedLogged;
+    private static volatile boolean sProbeLogged;
     private static volatile boolean sErrorLogged;
 
     private DpiMetricsCompat() {
@@ -49,7 +50,9 @@ final class DpiMetricsCompat {
                             try {
                                 if (!(param.thisObject instanceof Context)) return;
                                 Context context = (Context) param.thisObject;
-                                if (!enabled(context)) return;
+                                boolean on = enabled(context);
+                                logProbe(context, pkg, on);
+                                if (!on) return;
                                 normalize(context, pkg);
                             } catch (Throwable t) {
                                 if (!sErrorLogged) {
@@ -61,6 +64,32 @@ final class DpiMetricsCompat {
                     });
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hook install failed (" + pkg + "): " + t);
+        }
+    }
+
+    private static void logProbe(Context context, String pkg, boolean on) {
+        if (sProbeLogged) return;
+        try {
+            Resources resources = context.getResources();
+            Configuration config = resources.getConfiguration();
+            DisplayMetrics display = resources.getDisplayMetrics();
+            DisplayMetrics systemDisplay = Resources.getSystem().getDisplayMetrics();
+            // Keep boot logs quiet for the many apps that have no App Settings dpi value.
+            if (config.densityDpi == systemDisplay.densityDpi) return;
+            sProbeLogged = true;
+            XposedBridge.log(TAG + ": probe " + pkg
+                    + " ctx=" + context.getClass().getSimpleName()
+                    + " enabled=" + on
+                    + " cfgDpi=" + config.densityDpi
+                    + " dmDpi=" + display.densityDpi
+                    + " density=" + display.density
+                    + " px=" + display.widthPixels + "x" + display.heightPixels
+                    + " dp=" + config.screenWidthDp + "x" + config.screenHeightDp
+                    + " sw=" + config.smallestScreenWidthDp
+                    + " sysDpi=" + systemDisplay.densityDpi
+                    + " sysPx=" + systemDisplay.widthPixels + "x" + systemDisplay.heightPixels);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": probe failed (" + pkg + "): " + t);
         }
     }
 
@@ -90,9 +119,15 @@ final class DpiMetricsCompat {
         final int systemDensityDpi = systemDisplay.densityDpi;
         final int physicalWidth = systemDisplay.widthPixels;
         final int physicalHeight = systemDisplay.heightPixels;
+        // App Settings creates a ConfigurationContext whose DisplayMetrics stays
+        // 320x360, but whose dp Configuration still describes a 160x165dp screen.
+        // Taobao and other apps derive a Dialog limit of 160*0.75 x 165*0.75 = 120x124.
+        // Therefore validate the dp-derived bounds, not DisplayMetrics.widthPixels.
+        final int[] configPixels = DpiMetricsMath.pixelBoundsFromDp(
+                config.screenWidthDp, config.screenHeightDp, appDensityDpi);
 
         if (!DpiMetricsMath.needsRepair(physicalWidth, physicalHeight,
-                appDensityDpi, systemDensityDpi, oldWidthPixels, oldHeightPixels)) {
+                appDensityDpi, systemDensityDpi, configPixels[0], configPixels[1])) {
             return;
         }
 
@@ -146,7 +181,8 @@ final class DpiMetricsCompat {
             actual = resources.getDisplayMetrics();
             actualConfig = resources.getConfiguration();
             XposedBridge.log(TAG + ": fixed " + pkg + " dpi=" + appDensityDpi
-                    + " px=" + oldWidthPixels + "x" + oldHeightPixels
+                    + " cfgPx=" + configPixels[0] + "x" + configPixels[1]
+                    + " dmPx=" + oldWidthPixels + "x" + oldHeightPixels
                     + " -> " + actual.widthPixels + "x" + actual.heightPixels
                     + " dp=" + actualConfig.screenWidthDp + "x" + actualConfig.screenHeightDp
                     + " sw=" + actualConfig.smallestScreenWidthDp
