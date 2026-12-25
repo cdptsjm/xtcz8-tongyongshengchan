@@ -220,15 +220,7 @@ public class HookMain implements IXposedHookLoadPackage {
         hookSwipeDismiss(lp);
         hookAllAppsBack(lp);
         try { hookShortcutStub(lp); } catch (Throwable ignored) { }
-        try {
-            if (fitApp(lp.packageName)) {
-                hookGlobalDialogFit(lp);
-                hookGlobalSubWindowFit(lp);
-                hookGlobalOverlayFit(lp);
-            }
-        } catch (Throwable ignored) { }
         try { hookDisableKeyguardGlobal(lp); } catch (Throwable ignored) { }
-        try { hookGlobalTy2Fit(lp); } catch (Throwable ignored) { }
         try {
             if (lp.packageName != null && lp.packageName.startsWith("com.xtc")) {
                 hookXtcTimeoutWrites(lp);
@@ -888,8 +880,12 @@ public class HookMain implements IXposedHookLoadPackage {
                                         v.getContext().getContentResolver(),
                                         "z8sbf_aosp_lock", 1) == 1;
                                 if (on) {
-                                    v.setVisibility(View.GONE);
-                                    XposedBridge.log(TAG + ": xtc lock view suppressed");
+                                    if (v.getClass().getName().endsWith("UnlockGui")) {
+                                        coverXtcLock(v);
+                                    } else {
+                                        v.setVisibility(View.GONE);
+                                        XposedBridge.log(TAG + ": xtc lock view suppressed");
+                                    }
                                 }
                             } catch (Throwable ignored) {
                             }
@@ -899,6 +895,35 @@ public class HookMain implements IXposedHookLoadPackage {
                 }
             }
             XposedBridge.log(TAG + ": xtc lock suppress hooks x" + n);
+            try {
+                Class<?> vg = XposedHelpers.findClass("android.view.ViewGroup", lp.classLoader);
+                int na = 0;
+                for (final java.lang.reflect.Method m : vg.getDeclaredMethods()) {
+                    if (!"addView".equals(m.getName()) || m.getParameterTypes().length < 1) continue;
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object th = param.thisObject;
+                                if (!(th instanceof ViewGroup)) return;
+                                if (!"com.xtc.keyguard.UnlockGui".equals(th.getClass().getName())) return;
+                                Object a0 = param.args[0];
+                                if (!(a0 instanceof View)) return;
+                                View child = (View) a0;
+                                if (XTC_LOCK_VIEW_TAG.equals(child.getTag())) return;
+                                child.setVisibility(View.GONE);
+                                View ours = ((ViewGroup) th).findViewWithTag(XTC_LOCK_VIEW_TAG);
+                                if (ours != null) ours.bringToFront();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    na++;
+                }
+                XposedBridge.log(TAG + ": UnlockGui addView hooks x" + na);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": UnlockGui addView hook failed: " + t);
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": xtc lock suppress failed: " + t);
         }
@@ -1031,24 +1056,8 @@ public class HookMain implements IXposedHookLoadPackage {
 
     /** 在 SystemUI 进程内注册锁屏控制 */
     private void installAospLock(final Context ctx) {
-        try {
-            sLockHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-            android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, android.content.Intent i) {
-                    String a = i == null ? "" : i.getAction();
-                    if (android.content.Intent.ACTION_SCREEN_OFF.equals(a)) {
-                        showAospLock(ctx);
-                    }
-                }
-            };
-            android.content.IntentFilter f = new android.content.IntentFilter();
-            f.addAction(android.content.Intent.ACTION_SCREEN_OFF);
-            ctx.registerReceiver(r, f);
-            XposedBridge.log(TAG + ": aosp lock installed");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": aosp lock install failed: " + t);
-        }
+        // 方案X: AOSP 锁屏改为注入 XTC 自己的 UnlockGui 窗口, 不再单独建 SystemUI 窗口
+        XposedBridge.log(TAG + ": aosp lock: xtc-window overlay mode (SystemUI window disabled)");
     }
 
     private static boolean aospLockEnabled(Context ctx) {
@@ -1240,6 +1249,234 @@ public class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    private static android.view.View buildXtcAospLock(final Context ctx, final android.view.View xtcGui) {
+        try {
+            final android.widget.FrameLayout root = new android.widget.FrameLayout(ctx);
+            root.setBackgroundColor(0xFF000000);
+            // 自绘壁纸, 避免透出当前应用界面
+            final android.widget.ImageView wp = new android.widget.ImageView(ctx);
+            wp.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+            try {
+                android.app.WallpaperManager wmgr =
+                        android.app.WallpaperManager.getInstance(ctx);
+                android.graphics.drawable.Drawable d = null;
+                try {
+                    d = wmgr.getDrawable();
+                } catch (Throwable ignored) {
+                }
+                if (d != null) wp.setImageDrawable(d);
+                else XposedBridge.log(TAG + ": lock wallpaper null");
+            } catch (Throwable ignored) {
+            }
+            root.addView(wp, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            android.view.View scrim = new android.view.View(ctx);
+            scrim.setBackgroundColor(0x99000000);
+            root.addView(scrim, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+
+            final android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            box.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            box.setPadding(0, 46, 0, 0);
+
+            final android.widget.ImageView icon = new android.widget.ImageView(ctx);
+            try {
+                android.content.Context mc = ctx.createPackageContext(
+                        "com.kimi.statusbarfix", 0);
+                int rid = mc.getResources().getIdentifier(
+                        "ic_unlock_circle", "drawable", "com.kimi.statusbarfix");
+                if (rid != 0) icon.setImageDrawable(mc.getResources().getDrawable(rid));
+            } catch (Throwable ignored) {
+            }
+
+            final android.widget.TextView time = new android.widget.TextView(ctx);
+            time.setTextColor(0xFFFFFFFF);
+            time.setTextSize(56);
+            time.setGravity(android.view.Gravity.CENTER);
+            android.widget.LinearLayout.LayoutParams tlp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.topMargin = 12;
+            box.addView(time, tlp);
+
+            final android.widget.TextView date = new android.widget.TextView(ctx);
+            date.setTextColor(0xFFB0B0B0);
+            date.setTextSize(14);
+            date.setGravity(android.view.Gravity.CENTER);
+            box.addView(date);
+
+            final android.widget.TextView battery = new android.widget.TextView(ctx);
+            battery.setTextColor(0xFF80D8FF);
+            battery.setTextSize(14);
+            battery.setGravity(android.view.Gravity.CENTER);
+            box.addView(battery);
+
+            final android.widget.TextView hint = new android.widget.TextView(ctx);
+            hint.setText("上滑解锁");
+            hint.setTextColor(0xFF808080);
+            hint.setTextSize(11);
+            hint.setGravity(android.view.Gravity.CENTER);
+            android.widget.LinearLayout.LayoutParams hlp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                            android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+            hlp.topMargin = 26;
+            box.addView(hint, hlp);
+
+            android.widget.LinearLayout.LayoutParams ilp =
+                    new android.widget.LinearLayout.LayoutParams(74, 74);
+            ilp.topMargin = 8;
+            box.addView(icon, ilp);
+
+            root.addView(box, new android.widget.FrameLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+
+            final Runnable tick = new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        java.util.Date now = new java.util.Date();
+                        time.setText(new java.text.SimpleDateFormat("HH:mm",
+                                java.util.Locale.US).format(now));
+                        date.setText(new java.text.SimpleDateFormat("M月d日 EEEE",
+                                java.util.Locale.CHINA).format(now));
+                        int pct = 0;
+                        try {
+                            android.os.BatteryManager bm = (android.os.BatteryManager)
+                                    ctx.getSystemService(Context.BATTERY_SERVICE);
+                            pct = bm.getIntProperty(
+                                    android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                        } catch (Throwable ignored) {
+                        }
+                        battery.setText(pct + "%");
+                    } catch (Throwable ignored) {
+                    }
+                    if (sLockHandler != null) sLockHandler.postDelayed(this, 15000);
+                }
+            };
+            tick.run();
+
+            final Runnable resetAnim = new Runnable() {
+                @Override
+                public void run() {
+                    ironicon_reset(icon);
+                }
+            };
+
+            root.setOnTouchListener(new View.OnTouchListener() {
+                float y0 = -1;
+
+                @Override
+                public boolean onTouch(View v, android.view.MotionEvent e) {
+                    XposedBridge.log(TAG + ": lockTouch a=" + e.getAction() + " y=" + e.getY());
+                    int act = e.getAction();
+                    if (act == android.view.MotionEvent.ACTION_DOWN) {
+                        y0 = e.getY();
+                        icon.animate().cancel();
+                    } else if (act == android.view.MotionEvent.ACTION_MOVE) {
+                        if (y0 < 0) return true;
+                        float d = y0 - e.getY();
+                        if (d < 0) d = 0;
+                        icon.setTranslationY(-d);
+                        float a = 1f - d / 220f;
+                        if (a < 0.2f) a = 0.2f;
+                        icon.setAlpha(a);
+                    } else if (act == android.view.MotionEvent.ACTION_UP
+                            || act == android.view.MotionEvent.ACTION_CANCEL) {
+                        float d = y0 < 0 ? 0 : (y0 - e.getY());
+                        y0 = -1;
+                        if (d > 40) {
+                            icon.animate().translationY(-260f).alpha(0f)
+                                    .setDuration(220)
+                                    .withEndAction(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            unlockViaXtc(xtcGui, icon);
+                                        }
+                                    }).start();
+                        } else {
+                            resetAnim.run();
+                        }
+                    }
+                    return true;
+                }
+            });
+
+            return root;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": build xtc aosp lock failed: " + t);
+        }
+        return null;
+    }
+
+    private static final String XTC_LOCK_VIEW_TAG = "z8sbf_aosp_lock_view";
+
+    /** 方案X: 在 XTC 自己的锁屏窗口(UnlockGui)内注入并覆盖为 AOSP 锁屏 */
+    static void coverXtcLock(final android.view.View gui) {
+        try {
+            if (!(gui instanceof android.view.ViewGroup)) return;
+            if (gui.getClass().getName().indexOf("UnlockGui") < 0) return;
+            android.view.ViewGroup g = (android.view.ViewGroup) gui;
+            boolean on = android.provider.Settings.Global.getInt(
+                    g.getContext().getContentResolver(), "z8sbf_aosp_lock", 1) == 1;
+            if (!on) return;
+            android.view.View mine = g.findViewWithTag(XTC_LOCK_VIEW_TAG);
+            if (mine == null) {
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    android.view.View ch = g.getChildAt(i);
+                    if (ch.getVisibility() != android.view.View.GONE) ch.setVisibility(android.view.View.GONE);
+                }
+                mine = buildXtcAospLock(g.getContext(), gui);
+                if (mine == null) return;
+                mine.setTag(XTC_LOCK_VIEW_TAG);
+                g.addView(mine, new android.widget.RelativeLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+                XposedBridge.log(TAG + ": xtc lock covered by aosp view");
+            } else {
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    android.view.View ch = g.getChildAt(i);
+                    if (ch != mine && ch.getVisibility() != android.view.View.GONE) ch.setVisibility(android.view.View.GONE);
+                }
+                if (mine.getVisibility() != android.view.View.VISIBLE) mine.setVisibility(android.view.View.VISIBLE);
+                mine.bringToFront();
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": cover xtc lock failed: " + t);
+        }
+    }
+
+    /** 通过 XTC 自己的 unlockVisible(false) 让控制器隐藏锁屏窗口 */
+    private static void unlockViaXtc(android.view.View gui, android.view.View icon) {
+        try {
+            if (icon != null) ironicon_reset((android.widget.ImageView) icon);
+            boolean called = false;
+            if (gui != null) {
+                for (java.lang.reflect.Method m : gui.getClass().getDeclaredMethods()) {
+                    if ("a".equals(m.getName()) && m.getParameterTypes().length == 1
+                            && m.getParameterTypes()[0] == boolean.class) {
+                        m.setAccessible(true);
+                        m.invoke(gui, Boolean.FALSE);
+                        called = true;
+                        break;
+                    }
+                }
+            }
+            XposedBridge.log(TAG + ": xtc unlock called=" + called);
+            if (!called && gui != null) {
+                android.view.WindowManager wm = (android.view.WindowManager)
+                        gui.getContext().getSystemService(Context.WINDOW_SERVICE);
+                wm.removeView(gui);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": xtc unlock failed: " + t);
+        }
+    }
     /** 图标回弹动画 */
     private static void ironicon_reset(final android.widget.ImageView icon) {
         icon.animate().translationY(0f).alpha(1f).setDuration(200).start();
@@ -4259,301 +4496,17 @@ public class HookMain implements IXposedHookLoadPackage {
     /** 全局: 应用内子窗口(dialog 型 ty=2)超屏时限宽/限高+滚动 */
 
     /** 全局: 所有 ty=2 窗口若超出屏幕, 缩放并重新定位到屏幕内 */
-    private static void hookGlobalTy2Fit(XC_LoadPackage.LoadPackageParam lp) {
-        if ("com.android.systemui".equals(lp.packageName)) return;
-        try {
-            final Class<?> wmg = XposedHelpers.findClass(
-                    "android.view.WindowManagerGlobal", lp.classLoader);
-            int n = 0;
-            for (final java.lang.reflect.Method m : wmg.getDeclaredMethods()) {
-                if (!"addView".equals(m.getName())) continue;
-                if (m.getParameterTypes().length < 2) continue;
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            Object a0 = param.args[0];
-                            Object a1 = param.args[1];
-                            if (!(a0 instanceof View)) return;
-                            if (!(a1 instanceof android.view.WindowManager.LayoutParams)) return;
-                            android.view.WindowManager.LayoutParams wlp =
-                                    (android.view.WindowManager.LayoutParams) a1;
-                            if (wlp.type != 2) return;
-                            final View v = (View) a0;
-                            v.postDelayed(new Runnable() {
-                                @Override
-                                public void run() {
-                                    fitTy2Window(v);
-                                }
-                            }, 400);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-                n++;
-            }
-            if (n > 0) {
-                XposedBridge.log(TAG + ": ty2 fit hook x" + n + " (" + lp.packageName + ")");
-            }
-        } catch (Throwable ignored) {
-        }
-    }
 
-    private static void fitTy2Window(View v) {
-        try {
-            if (!(v instanceof android.view.ViewGroup)) return;
-            if ("1".equals(String.valueOf(v.getTag()))) return;
-            android.util.DisplayMetrics dm =
-                    v.getContext().getResources().getDisplayMetrics();
-            int sw = dm.widthPixels;
-            int sh = dm.heightPixels;
-            int w = v.getWidth();
-            int h = v.getHeight();
-            if (w <= 0 || h <= 0) return;
-            int[] loc = new int[2];
-            v.getLocationOnScreen(loc);
-            int tol = 4;
-            boolean out = loc[0] < -tol || loc[1] < -tol
-                    || loc[0] + w > sw + tol || loc[1] + h > sh + tol;
-            if (!out && w <= sw && h <= sh) return;
-            v.setTag("1");
-            float s = 1f;
-            if (loc[0] < -tol || loc[1] < -tol || w > sw + tol || h > sh + tol) {
-                s = Math.min((float) sw / w, (float) sh / h);
-                if (s > 1f) s = 1f;
-                if (s < 1f) {
-                    v.setPivotX(0f);
-                    v.setPivotY(0f);
-                    v.setScaleX(s);
-                    v.setScaleY(s);
-                }
-            }
-            float rw = w * s;
-            float rh = h * s;
-            float curX = loc[0] + v.getTranslationX();
-            float curY = loc[1] + v.getTranslationY();
-            float dx = (sw - rw) / 2f - curX;
-            float dy = (sh - rh) / 2f - curY;
-            v.setTranslationX(v.getTranslationX() + dx);
-            v.setTranslationY(v.getTranslationY() + dy);
-            XposedBridge.log(TAG + ": ty2 fit " + w + "x" + h + " at " + loc[0] + ","
-                    + loc[1] + " scale=" + s);
-        } catch (Throwable ignored) {
-        }
-    }
     /** 单应用: 超大对话框适配 320x360 屏幕(限宽/限高+内部滚动) */
-    private void hookGlobalDialogFit(XC_LoadPackage.LoadPackageParam lp) {
-        try {
-            Class<?> dlg = XposedHelpers.findClass("android.app.Dialog", lp.classLoader);
-            XposedHelpers.findAndHookMethod(dlg, "show", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    fitDialog((android.app.Dialog) param.thisObject);
-                }
-            });
-        } catch (Throwable ignored) {
-        }
-    }
 
     /** 临时诊断: 记录淘宝进程内新增的大尺寸视图类名 */
     /** 小屏弹窗适配只对指定应用生效 */
-    private static final String FIT_PKG_PREFIX = "com.taobao.";
 
-    private static boolean fitApp(String pkg) {
-        return pkg != null && pkg.startsWith(FIT_PKG_PREFIX);
-    }
     /** 单应用: 应用内 addContentView 自定义浮层超屏时限高+滚动 */
-    private void hookGlobalOverlayFit(XC_LoadPackage.LoadPackageParam lp) {
-        XC_MethodHook cb = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    Object a0 = param.args[0];
-                    if (!(a0 instanceof View)) return;
-                    final View v = (View) a0;
-                    v.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            fitOverlay(v);
-                        }
-                    }, 300);
-                } catch (Throwable ignored) {
-                }
-            }
-        };
-        try {
-            XposedHelpers.findAndHookMethod("android.view.Window", lp.classLoader,
-                    "addContentView", View.class, ViewGroup.LayoutParams.class, cb);
-        } catch (Throwable ignored) {
-        }
-        try {
-            XposedHelpers.findAndHookMethod("com.android.internal.policy.PhoneWindow",
-                    lp.classLoader, "addContentView", View.class,
-                    ViewGroup.LayoutParams.class, cb);
-        } catch (Throwable ignored) {
-        }
-    }
 
-    private static void fitOverlay(View v) {
-        try {
-            if (!(v instanceof android.view.ViewGroup)) return;
-            if ("1".equals(String.valueOf(v.getTag()))) return;
-            android.util.DisplayMetrics dm =
-                    v.getContext().getResources().getDisplayMetrics();
-            int maxW = dm.widthPixels - 12;
-            int maxH = dm.heightPixels - 24;
-            int dw = v.getWidth();
-            int dh = v.getHeight();
-            if (dw <= maxW && dh <= maxH) return;
-            v.setTag("1");
-            android.view.ViewGroup.LayoutParams lp = v.getLayoutParams();
-            if (dh > maxH) {
-                wrapDialogScroll(v);
-                if (lp != null) {
-                    lp.height = maxH;
-                    if (dw > maxW) lp.width = maxW;
-                    v.setLayoutParams(lp);
-                }
-            } else if (lp != null) {
-                lp.width = maxW;
-                v.setLayoutParams(lp);
-            }
-            XposedBridge.log(TAG + ": overlay fit " + dw + "x" + dh
-                    + " -> " + (lp == null ? "?" : lp.width + "x" + lp.height));
-        } catch (Throwable ignored) {
-        }
-    }
     /** 单应用: 子窗口(dialog/popup 型)超屏时限宽/限高+内部滚动 */
-    private void hookGlobalSubWindowFit(XC_LoadPackage.LoadPackageParam lp) {
-        if ("com.android.systemui".equals(lp.packageName)) return;
-        try {
-            XposedHelpers.findAndHookMethod("android.view.WindowManagerImpl", lp.classLoader,
-                    "addView", View.class, ViewGroup.LayoutParams.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                Object a0 = param.args[0];
-                                Object a1 = param.args[1];
-                                if (!(a0 instanceof View)) return;
-                                if (!(a1 instanceof android.view.WindowManager.LayoutParams)) return;
-                                android.view.WindowManager.LayoutParams wlp =
-                                        (android.view.WindowManager.LayoutParams) a1;
-                                int ty = wlp.type;
-                                if (!(ty == 2 || (ty >= 1000 && ty <= 1003))) return;
-                                final View v = (View) a0;
-                                final android.view.WindowManager wm =
-                                        (android.view.WindowManager) param.thisObject;
-                                v.postDelayed(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        fitSubWindow(v, wlp, wm);
-                                    }
-                                }, 300);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-        } catch (Throwable ignored) {
-        }
-    }
 
-    private static void fitSubWindow(View v,
-            android.view.WindowManager.LayoutParams wlp,
-            android.view.WindowManager wm) {
-        try {
-            if (!(v instanceof android.view.ViewGroup)) return;
-            if ("1".equals(String.valueOf(v.getTag()))) return;
-            android.util.DisplayMetrics dm =
-                    v.getContext().getResources().getDisplayMetrics();
-            int maxW = dm.widthPixels - 12;
-            int maxH = dm.heightPixels - 24;
-            int dw = v.getWidth();
-            int dh = v.getHeight();
-            if (dw <= maxW && dh <= maxH) return;
-            v.setTag("1");
-            if (dh > maxH) {
-                wrapDialogScroll(v);
-                wlp.height = maxH;
-                wlp.width = maxW;
-            } else if (dw > maxW) {
-                wlp.width = maxW;
-            }
-            wm.updateViewLayout(v, wlp);
-            XposedBridge.log(TAG + ": subwindow fit " + dw + "x" + dh
-                    + " -> " + wlp.width + "x" + wlp.height);
-        } catch (Throwable ignored) {
-        }
-    }
-    private static void fitDialog(final android.app.Dialog d) {
-        try {
-            final android.view.Window w = d.getWindow();
-            if (w == null) return;
-            final android.view.View decor = w.getDecorView();
-            if (decor == null) return;
-            decor.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        if ("1".equals(String.valueOf(decor.getTag()))) return;
-                        android.util.DisplayMetrics dm =
-                                d.getContext().getResources().getDisplayMetrics();
-                        int maxW = dm.widthPixels - 12;
-                        int maxH = dm.heightPixels - 24;
-                        int dw = decor.getWidth();
-                        int dh = decor.getHeight();
-                        if (dh <= maxH && dw <= maxW) return;
-                        decor.setTag("1");
-                        android.view.WindowManager.LayoutParams lp = w.getAttributes();
-                        if (dh > maxH) {
-                            wrapDialogScroll(decor);
-                            lp.height = maxH;
-                            lp.width = maxW;
-                        } else if (dw > maxW) {
-                            lp.width = maxW;
-                        }
-                        w.setAttributes(lp);
-                        w.setLayout(lp.width, lp.height);
-                        XposedBridge.log(TAG + ": dialog fit " + dw + "x" + dh
-                                + " -> " + lp.width + "x" + lp.height);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }, 250);
-        } catch (Throwable ignored) {
-        }
-    }
 
-    private static void wrapDialogScroll(android.view.View decor) {
-        try {
-            if (!(decor instanceof android.view.ViewGroup)) return;
-            android.view.ViewGroup dg = (android.view.ViewGroup) decor;
-            if (dg.getChildCount() == 1
-                    && dg.getChildAt(0) instanceof android.widget.ScrollView) return;
-            java.util.List<android.view.View> kids = new java.util.ArrayList<android.view.View>();
-            for (int i = 0; i < dg.getChildCount(); i++) {
-                kids.add(dg.getChildAt(i));
-            }
-            if (kids.isEmpty()) return;
-            dg.removeAllViews();
-            android.widget.FrameLayout inner =
-                    new android.widget.FrameLayout(dg.getContext());
-            for (android.view.View k : kids) {
-                inner.addView(k, new android.widget.FrameLayout.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-            }
-            android.widget.ScrollView sv = new android.widget.ScrollView(dg.getContext());
-            sv.setFillViewport(false);
-            sv.addView(inner, new android.widget.FrameLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
-            dg.addView(sv, new android.widget.FrameLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-        } catch (Throwable ignored) {
-        }
-    }
     /** 修复 Settings 弹窗白底白字: 对话框窗口背景改为深色 */
     private void hookSettingsDialogs(XC_LoadPackage.LoadPackageParam lp) {
         try {
