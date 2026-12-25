@@ -1102,7 +1102,7 @@ public class HookMain implements IXposedHookLoadPackage {
             final android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
             box.setOrientation(android.widget.LinearLayout.VERTICAL);
             box.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
-            box.setPadding(0, 46, 0, 0);
+            box.setPadding(0, 24, 0, 0);
 
             final android.widget.ImageView icon = new android.widget.ImageView(ctx);
             try {
@@ -1116,42 +1116,42 @@ public class HookMain implements IXposedHookLoadPackage {
 
             final android.widget.TextView time = new android.widget.TextView(ctx);
             time.setTextColor(0xFFFFFFFF);
-            time.setTextSize(56);
+            time.setTextSize(38);
             time.setGravity(android.view.Gravity.CENTER);
             android.widget.LinearLayout.LayoutParams tlp =
                     new android.widget.LinearLayout.LayoutParams(
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-            tlp.topMargin = 12;
+            tlp.topMargin = 8;
             box.addView(time, tlp);
 
             final android.widget.TextView date = new android.widget.TextView(ctx);
             date.setTextColor(0xFFB0B0B0);
-            date.setTextSize(14);
+            date.setTextSize(12);
             date.setGravity(android.view.Gravity.CENTER);
             box.addView(date);
 
             final android.widget.TextView battery = new android.widget.TextView(ctx);
             battery.setTextColor(0xFF80D8FF);
-            battery.setTextSize(14);
+            battery.setTextSize(12);
             battery.setGravity(android.view.Gravity.CENTER);
             box.addView(battery);
 
             final android.widget.TextView hint = new android.widget.TextView(ctx);
             hint.setText("上滑解锁");
             hint.setTextColor(0xFF808080);
-            hint.setTextSize(11);
+            hint.setTextSize(10);
             hint.setGravity(android.view.Gravity.CENTER);
             android.widget.LinearLayout.LayoutParams hlp =
                     new android.widget.LinearLayout.LayoutParams(
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-            hlp.topMargin = 26;
+            hlp.topMargin = 16;
             box.addView(hint, hlp);
 
             android.widget.LinearLayout.LayoutParams ilp =
-                    new android.widget.LinearLayout.LayoutParams(74, 74);
-            ilp.topMargin = 8;
+                    new android.widget.LinearLayout.LayoutParams(62, 62);
+            ilp.topMargin = 6;
             box.addView(icon, ilp);
 
             root.addView(box, new android.widget.FrameLayout.LayoutParams(
@@ -1280,7 +1280,7 @@ public class HookMain implements IXposedHookLoadPackage {
             final android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
             box.setOrientation(android.widget.LinearLayout.VERTICAL);
             box.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
-            box.setPadding(0, 46, 0, 0);
+            box.setPadding(0, 24, 0, 0);
 
             final android.widget.ImageView icon = new android.widget.ImageView(ctx);
             try {
@@ -1294,42 +1294,42 @@ public class HookMain implements IXposedHookLoadPackage {
 
             final android.widget.TextView time = new android.widget.TextView(ctx);
             time.setTextColor(0xFFFFFFFF);
-            time.setTextSize(56);
+            time.setTextSize(38);
             time.setGravity(android.view.Gravity.CENTER);
             android.widget.LinearLayout.LayoutParams tlp =
                     new android.widget.LinearLayout.LayoutParams(
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-            tlp.topMargin = 12;
+            tlp.topMargin = 8;
             box.addView(time, tlp);
 
             final android.widget.TextView date = new android.widget.TextView(ctx);
             date.setTextColor(0xFFB0B0B0);
-            date.setTextSize(14);
+            date.setTextSize(12);
             date.setGravity(android.view.Gravity.CENTER);
             box.addView(date);
 
             final android.widget.TextView battery = new android.widget.TextView(ctx);
             battery.setTextColor(0xFF80D8FF);
-            battery.setTextSize(14);
+            battery.setTextSize(12);
             battery.setGravity(android.view.Gravity.CENTER);
             box.addView(battery);
 
             final android.widget.TextView hint = new android.widget.TextView(ctx);
             hint.setText("上滑解锁");
             hint.setTextColor(0xFF808080);
-            hint.setTextSize(11);
+            hint.setTextSize(10);
             hint.setGravity(android.view.Gravity.CENTER);
             android.widget.LinearLayout.LayoutParams hlp =
                     new android.widget.LinearLayout.LayoutParams(
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
                             android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-            hlp.topMargin = 26;
+            hlp.topMargin = 16;
             box.addView(hint, hlp);
 
             android.widget.LinearLayout.LayoutParams ilp =
-                    new android.widget.LinearLayout.LayoutParams(74, 74);
-            ilp.topMargin = 8;
+                    new android.widget.LinearLayout.LayoutParams(62, 62);
+            ilp.topMargin = 6;
             box.addView(icon, ilp);
 
             root.addView(box, new android.widget.FrameLayout.LayoutParams(
