@@ -882,13 +882,8 @@ public class HookMain implements IXposedHookLoadPackage {
                                 boolean on = android.provider.Settings.Global.getInt(
                                         v.getContext().getContentResolver(),
                                         "z8sbf_aosp_lock", 1) == 1;
-                                if (on) {
-                                    if (v.getClass().getName().endsWith("UnlockGui")) {
-                                        coverXtcLock(v);
-                                    } else {
-                                        v.setVisibility(View.GONE);
-                                        XposedBridge.log(TAG + ": xtc lock view suppressed");
-                                    }
+                                if (on && v.getClass().getName().endsWith("UnlockGui")) {
+                                    coverXtcLock(v);
                                 }
                             } catch (Throwable ignored) {
                             }
@@ -914,9 +909,12 @@ public class HookMain implements IXposedHookLoadPackage {
                                 if (!(a0 instanceof View)) return;
                                 View child = (View) a0;
                                 if (XTC_LOCK_VIEW_TAG.equals(child.getTag())) return;
-                                child.setVisibility(View.GONE);
+                                boolean charging = isPluggedInXtc(((View) th).getContext());
                                 View ours = ((ViewGroup) th).findViewWithTag(XTC_LOCK_VIEW_TAG);
-                                if (ours != null) ours.bringToFront();
+                                if (ours != null) {
+                                    ours.setVisibility(charging ? View.GONE : View.VISIBLE);
+                                    if (!charging) ours.bringToFront();
+                                }
                             } catch (Throwable ignored) {
                             }
                         }
@@ -1420,6 +1418,42 @@ public class HookMain implements IXposedHookLoadPackage {
     private static final String XTC_LOCK_VIEW_TAG = "z8sbf_aosp_lock_view";
 
     /** 方案X: 在 XTC 自己的锁屏窗口(UnlockGui)内注入并覆盖为 AOSP 锁屏 */
+    private static volatile View sXtcLockGui;
+    private static boolean sLockPowerReceiver;
+
+    /** 是否正在充电(插电) */
+    private static boolean isPluggedInXtc(Context ctx) {
+        try {
+            android.content.Intent i = ctx.registerReceiver(null,
+                    new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED));
+            if (i != null) {
+                return i.getIntExtra("plugged", 0) != 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static void ensureLockPowerReceiver(Context ctx) {
+        if (sLockPowerReceiver) return;
+        sLockPowerReceiver = true;
+        try {
+            android.content.IntentFilter f = new android.content.IntentFilter();
+            f.addAction(android.content.Intent.ACTION_POWER_CONNECTED);
+            f.addAction(android.content.Intent.ACTION_POWER_DISCONNECTED);
+            ctx.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, android.content.Intent i) {
+                    View g = sXtcLockGui;
+                    XposedBridge.log(TAG + ": lock power state changed, gui=" + (g != null));
+                    if (g != null) coverXtcLock(g);
+                }
+            }, f);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 方案X(改): XTC 原生内容保持不动; 充电时显示 XTC 充电动画, 未充电时用 AOSP 锁屏盖在最上层 */
     static void coverXtcLock(final android.view.View gui) {
         try {
             if (!(gui instanceof android.view.ViewGroup)) return;
@@ -1428,12 +1462,10 @@ public class HookMain implements IXposedHookLoadPackage {
             boolean on = android.provider.Settings.Global.getInt(
                     g.getContext().getContentResolver(), "z8sbf_aosp_lock", 1) == 1;
             if (!on) return;
+            sXtcLockGui = g;
+            ensureLockPowerReceiver(g.getContext());
             android.view.View mine = g.findViewWithTag(XTC_LOCK_VIEW_TAG);
             if (mine == null) {
-                for (int i = 0; i < g.getChildCount(); i++) {
-                    android.view.View ch = g.getChildAt(i);
-                    if (ch.getVisibility() != android.view.View.GONE) ch.setVisibility(android.view.View.GONE);
-                }
                 mine = buildXtcAospLock(g.getContext(), gui);
                 if (mine == null) return;
                 mine.setTag(XTC_LOCK_VIEW_TAG);
@@ -1441,13 +1473,13 @@ public class HookMain implements IXposedHookLoadPackage {
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT));
                 XposedBridge.log(TAG + ": xtc lock covered by aosp view");
-            } else {
-                for (int i = 0; i < g.getChildCount(); i++) {
-                    android.view.View ch = g.getChildAt(i);
-                    if (ch != mine && ch.getVisibility() != android.view.View.GONE) ch.setVisibility(android.view.View.GONE);
-                }
-                if (mine.getVisibility() != android.view.View.VISIBLE) mine.setVisibility(android.view.View.VISIBLE);
-                mine.bringToFront();
+            }
+            boolean charging = isPluggedInXtc(g.getContext());
+            int want = charging ? android.view.View.GONE : android.view.View.VISIBLE;
+            if (mine.getVisibility() != want) mine.setVisibility(want);
+            if (!charging) mine.bringToFront();
+            if (charging) {
+                XposedBridge.log(TAG + ": charging -> xtc charge animation shown");
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": cover xtc lock failed: " + t);
@@ -1455,18 +1487,30 @@ public class HookMain implements IXposedHookLoadPackage {
     }
 
     /** 通过 XTC 自己的 unlockVisible(false) 让控制器隐藏锁屏窗口 */
+    /** 通过 XTC 控制器的 hideWindowUnlockLayout(reason) 完成解锁(充电/未充电通用) */
     private static void unlockViaXtc(android.view.View gui, android.view.View icon) {
         try {
             if (icon != null) ironicon_reset((android.widget.ImageView) icon);
             boolean called = false;
             if (gui != null) {
-                for (java.lang.reflect.Method m : gui.getClass().getDeclaredMethods()) {
-                    if ("a".equals(m.getName()) && m.getParameterTypes().length == 1
-                            && m.getParameterTypes()[0] == boolean.class) {
-                        m.setAccessible(true);
-                        m.invoke(gui, Boolean.FALSE);
-                        called = true;
-                        break;
+                Object mediator = null;
+                for (java.lang.reflect.Field f : gui.getClass().getDeclaredFields()) {
+                    if (f.getType() != null
+                            && "com.xtc.i3launcher.cua".equals(f.getType().getName())) {
+                        f.setAccessible(true);
+                        mediator = f.get(gui);
+                        if (mediator != null) break;
+                    }
+                }
+                if (mediator != null) {
+                    for (java.lang.reflect.Method m : mediator.getClass().getDeclaredMethods()) {
+                        if ("a".equals(m.getName()) && m.getParameterTypes().length == 1
+                                && m.getParameterTypes()[0] == String.class) {
+                            m.setAccessible(true);
+                            m.invoke(mediator, "z8sbf_aosp_lock_unlock");
+                            called = true;
+                            break;
+                        }
                     }
                 }
             }
