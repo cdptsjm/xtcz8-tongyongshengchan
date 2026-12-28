@@ -1055,6 +1055,14 @@ public class HookMain implements IXposedHookLoadPackage {
     private static View sLockView;
     private static android.os.Handler sLockHandler;
 
+    /** 锁屏 tick 使用的 Handler(兼容 SystemUI / launcher 两个进程) */
+    private static android.os.Handler lockHandler() {
+        if (sLockHandler == null) {
+            sLockHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+        }
+        return sLockHandler;
+    }
+
     /** 在 SystemUI 进程内注册锁屏控制 */
     private void installAospLock(final Context ctx) {
         // 方案X: AOSP 锁屏改为注入 XTC 自己的 UnlockGui 窗口, 不再单独建 SystemUI 窗口
@@ -1179,7 +1187,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         battery.setText(pct + "%");
                     } catch (Throwable ignored) {
                     }
-                    if (sLockHandler != null) sLockHandler.postDelayed(this, 15000);
+                    if (time.getParent() != null) lockHandler().postDelayed(this, 15000);
                 }
             };
             tick.run();
@@ -1357,7 +1365,7 @@ public class HookMain implements IXposedHookLoadPackage {
                         battery.setText(pct + "%");
                     } catch (Throwable ignored) {
                     }
-                    if (sLockHandler != null) sLockHandler.postDelayed(this, 15000);
+                    if (time.getParent() != null) lockHandler().postDelayed(this, 15000);
                 }
             };
             tick.run();
@@ -2224,6 +2232,7 @@ public class HookMain implements IXposedHookLoadPackage {
 
 
     private void hookSystemServer(XC_LoadPackage.LoadPackageParam lp) {
+        try { hookSmsDeliveryBridge(lp); } catch (Throwable ignored) { }
         // 拦截 XTC 写/清壁纸(防止重启后被写成黑图)
         try {
             Class<?> wms3 = XposedHelpers.findClass(
@@ -7601,6 +7610,101 @@ public class HookMain implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + ": watch face installed");
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": watch face install failed: " + t);
+        }
+    }
+    private void hookSmsDeliveryBridge(XC_LoadPackage.LoadPackageParam lp) {
+        try {
+            Class<?> ams = XposedHelpers.findClass(
+                    "com.android.server.am.ActivityManagerService", lp.classLoader);
+            int n = 0;
+            for (final java.lang.reflect.Method m : ams.getDeclaredMethods()) {
+                if (!"broadcastIntentLocked".equals(m.getName())) continue;
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            mirrorSmsDeliver(param.args);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                n++;
+            }
+            XposedBridge.log(TAG + ": sms deliver bridge hook x" + n);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": sms deliver bridge hook failed: " + t);
+        }
+    }
+
+    private static volatile String sLastMirroredSms;
+
+    private static void mirrorSmsDeliver(Object[] args) {
+        android.content.Intent intent = null;
+        for (Object a : args) {
+            if (a instanceof android.content.Intent) { intent = (android.content.Intent) a; break; }
+        }
+        if (intent == null) return;
+        if (!"android.provider.Telephony.SMS_DELIVER".equals(intent.getAction())) return;
+        try {
+            android.content.Context sysCtx = null;
+            try {
+                Class<?> at = Class.forName("android.app.ActivityThread");
+                Object cur = XposedHelpers.callStaticMethod(at, "currentActivityThread");
+                if (cur != null) {
+                    sysCtx = (android.content.Context) XposedHelpers.callMethod(cur, "getSystemContext");
+                }
+            } catch (Throwable ignored) {
+            }
+            if (sysCtx == null) return;
+            String def = android.provider.Settings.Secure.getString(
+                    sysCtx.getContentResolver(), "sms_default_application");
+            if (!"com.jm.message".equals(def)) return;
+            android.os.Bundle ex = intent.getExtras();
+            if (ex == null) return;
+            Object[] pdus = (Object[]) ex.get("pdus");
+            if (pdus == null || pdus.length == 0) return;
+            String fmt = ex.getString("format");
+            StringBuilder body = new StringBuilder();
+            String address = null;
+            long ts = 0;
+            for (Object p : pdus) {
+                android.telephony.SmsMessage sm = (fmt != null)
+                        ? android.telephony.SmsMessage.createFromPdu((byte[]) p, fmt)
+                        : android.telephony.SmsMessage.createFromPdu((byte[]) p);
+                if (address == null) {
+                    address = sm.getDisplayOriginatingAddress();
+                    ts = sm.getTimestampMillis();
+                }
+                body.append(sm.getMessageBody());
+            }
+            if (address == null) return;
+            String key = address + "|" + body + "|" + ts;
+            if (key.equals(sLastMirroredSms)) return;
+            android.database.Cursor c = sysCtx.getContentResolver().query(
+                    android.net.Uri.parse("content://sms"), new String[]{"_id"},
+                    "address=? AND body=? AND date=?",
+                    new String[]{address, body.toString(), String.valueOf(ts)}, null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) { c.close(); return; }
+                } catch (Throwable ignored) {
+                } finally {
+                    try { c.close(); } catch (Throwable ignored) {}
+                }
+            }
+            sLastMirroredSms = key;
+            android.content.ContentValues v = new android.content.ContentValues();
+            v.put("address", address);
+            v.put("body", body.toString());
+            v.put("type", 1);
+            v.put("date", ts > 0 ? ts : System.currentTimeMillis());
+            v.put("read", 0);
+            v.put("thread_id", 1);
+            android.net.Uri u = sysCtx.getContentResolver().insert(
+                    android.net.Uri.parse("content://sms"), v);
+            XposedBridge.log(TAG + ": mirrored SMS_DELIVER from " + address + " -> " + u);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": mirror sms failed: " + t);
         }
     }
 }
